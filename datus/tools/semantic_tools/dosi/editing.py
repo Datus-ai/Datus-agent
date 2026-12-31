@@ -19,7 +19,8 @@ import yaml
 from sqlglot import exp
 
 from datus.tools.semantic_tools.dosi.authoring import dosi_validation_text_payload
-from datus.utils.ossie_format import EXTENSIONS, dialect_entries, upgrade_document
+from datus.tools.semantic_tools.dosi.model import iter_metrics, validate_declarations
+from datus.utils.ossie_format import EXTENSIONS, dialect_entries, load_osi_yaml, upgrade_document
 
 _OPERATORS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Mod: "%"}
 _MAX_EXPANDED_SQL = 1_000_000
@@ -130,17 +131,26 @@ def prepare_metric_definitions(
     *,
     rename_from: str | None = None,
     rename_to: str | None = None,
+    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Expand affected compose definitions atomically and validate the candidate."""
     try:
-        document = yaml.safe_load(model_text)
+        document = load_osi_yaml(model_text)
         upgrade_document(document)
         models = [document] if isinstance(document, dict) and "datasets" in document else None
         if not isinstance(models, list) or len(models) != 1:
             raise ValueError("The editor requires one root model with datasets")
-        metrics = models[0].get("metrics", [])
-        by_name = {metric["name"]: metric for metric in metrics}
-        if len(by_name) != len(metrics):
+        prior = copy.deepcopy(previous) if isinstance(previous, dict) else None
+        if prior is not None:
+            try:
+                upgrade_document(prior)
+            except ValueError:
+                # A corrupt extension on disk must not prevent repairing the candidate.
+                prior = previous
+        validate_declarations(document, prior)
+        metrics = list(iter_metrics(document))
+        by_name = {name: metric for name, metric, _ in metrics}
+        if len({name.lower() for name in by_name}) != len(metrics):
             raise ValueError("Metric names must be unique")
         if len(metrics) > 1000:
             raise ValueError("Automatic preparation supports at most 1000 metrics per model")
@@ -168,6 +178,10 @@ def prepare_metric_definitions(
                     renamed = False
                     for node in ast.walk(tree):
                         if isinstance(node, ast.Name) and node.id == rename_from:
+                            if "." in rename_to:
+                                raise ValueError(
+                                    f"{name}: compose cannot reference dotted metric {rename_to!r}; update the formula manually"
+                                )
                             node.id = rename_to
                             renamed = True
                     if renamed:

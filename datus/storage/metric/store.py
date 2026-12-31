@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 import pyarrow as pa
 import yaml
-from datus_storage_base.conditions import WhereExpr, and_, eq, in_, not_, or_
+from datus_storage_base.conditions import WhereExpr, and_, eq, in_, like, not_, or_
 
 from datus.configuration.agent_config import AgentConfig
 from datus.storage.base import EmbeddingModel
@@ -32,8 +32,12 @@ METRIC_ID_PREFIX = "metric:"
 _METRIC_DEFINITION_FIELDS = ("semantic_model_name", "metric_type", "measure_expr", "base_measures")
 _METRIC_LOOKUP_MAX_QUERY_LENGTH = 120
 _METRIC_EXACT_QUERY_PATTERN = re.compile(r"^[0-9A-Za-z_.:/-]+$")
-_METRIC_LOOKUP_TOKEN_PATTERN = re.compile(r"[^0-9a-zA-Z]+")
+_METRIC_LOOKUP_TOKEN_PATTERN = re.compile(r"[^0-9a-zA-Z.]+")
 _METRIC_LOOKUP_COLUMNS = {"name": "name_lookup_key", "id": "id_lookup_key"}
+# A nullable indexed marker distinguishes v1 Lance fragments (including
+# non-null but lossy keys) from migrated rows in each shared datasource.
+_LOOKUP_VERSION = "metric_lookup_version"
+_LOOKUP_FIELDS = (*_METRIC_LOOKUP_COLUMNS.values(), _LOOKUP_VERSION)
 
 
 def _display_name_query(value: Any) -> str:
@@ -214,18 +218,18 @@ class MetricStorage(BaseSubjectEmbeddingStore):
                 and_(datasource_condition(self.datasource_id), self._missing_exact_lookup_keys())
             ):
                 # Lance upserts leave new fragments outside the existing index.
-                for column in _METRIC_LOOKUP_COLUMNS.values():
+                for column in _LOOKUP_FIELDS:
                     self._create_scalar_index(column)
             else:
                 self.prepare_exact_lookup()
 
     def _has_exact_lookup_columns(self) -> bool:
         table = self._open_existing_table_for_read()
-        return set(_METRIC_LOOKUP_COLUMNS.values()).issubset(getattr(table, "column_names", ()))
+        return set(_LOOKUP_FIELDS).issubset(getattr(table, "column_names", ()))
 
     @staticmethod
     def _missing_exact_lookup_keys() -> WhereExpr:
-        return or_(*(eq(column, None) for column in _METRIC_LOOKUP_COLUMNS.values()))
+        return or_(*(eq(column, None) for column in _LOOKUP_FIELDS))
 
     @staticmethod
     def _exact_lookup_values(values: Dict[str, Any]) -> Dict[str, str]:
@@ -261,21 +265,26 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             column: metric_lookup_expression(field, _METRIC_LOOKUP_MAX_QUERY_LENGTH)
             for field, column in _METRIC_LOOKUP_COLUMNS.items()
         }
+        expressions[_LOOKUP_VERSION] = "'2'"
         if not self._has_exact_lookup_columns():
             table.ensure_columns(
-                {column: f"NULLIF({field}, {field})" for field, column in _METRIC_LOOKUP_COLUMNS.items()}
+                {column: "NULLIF(name,name)" for column in _LOOKUP_FIELDS if column not in table.column_names}
             )
 
         rows = self._search_all(
             where=scope,
-            select_fields=[*_METRIC_LOOKUP_COLUMNS, *_METRIC_LOOKUP_COLUMNS.values()],
+            select_fields=[*_METRIC_LOOKUP_COLUMNS, *_LOOKUP_FIELDS],
         ).to_pylist()
-        if any(any(row[column] != key for column, key in self._exact_lookup_values(row).items()) for row in rows):
+        if any(
+            row[_LOOKUP_VERSION] != "2"
+            or any(row[column] != key for column, key in self._exact_lookup_values(row).items())
+            for row in rows
+        ):
             # Updating only the changed rows can move them behind other equal
             # matches in scan order. Recompute the scope in a single mutation.
             update_expressions(scope, expressions)
 
-        for column in _METRIC_LOOKUP_COLUMNS.values():
+        for column in _LOOKUP_FIELDS:
             table.create_scalar_index(column)
 
     def _apply_default_values(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -283,6 +292,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
         if self._has_exact_lookup_columns():
             for row in data:
                 row.update(self._exact_lookup_values(row))
+                row[_LOOKUP_VERSION] = "2"
         return data
 
     def update(self, where: WhereExpr, update_values: Dict[str, Any], unique_filter: Optional[WhereExpr] = None):
@@ -295,9 +305,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
     ) -> pa.Table:
         result = super()._search_all(where, select_fields, limit)
         if not select_fields:
-            result = result.drop(
-                [column for column in _METRIC_LOOKUP_COLUMNS.values() if column in result.column_names]
-            )
+            result = result.drop([column for column in _LOOKUP_FIELDS if column in result.column_names])
         return result
 
     def _ensure_persisted_scope_columns(self) -> None:
@@ -488,12 +496,12 @@ class MetricStorage(BaseSubjectEmbeddingStore):
         )
         if query_text and not select_fields:
             for row in results:
-                for column in _METRIC_LOOKUP_COLUMNS.values():
+                for column in _LOOKUP_FIELDS:
                     row.pop(column, None)
         return results
 
     def search_indexed_exact_metrics(
-        self, query_keys: Set[str], subject_path: Optional[List[str]], extra_conditions: List
+        self, query_keys: Set[str], subject_path: Optional[List[str]], extra_conditions: List, *, strict: bool = False
     ) -> Optional[List[Dict[str, Any]]]:
         """Return exact hits, or defer to the original ordering on ties."""
         pg_table = postgres_vector_table(self._open_existing_table_for_read())
@@ -509,8 +517,10 @@ class MetricStorage(BaseSubjectEmbeddingStore):
         results = []
         for where in self._subject_search_conditions(subject_path, "name", extra_conditions):
             if pg_table is not None:
-                ids = postgres_metric_lookup_ids(pg_table, where, query_keys, _METRIC_LOOKUP_MAX_QUERY_LENGTH)
-                if len(ids) > 2:
+                ids = postgres_metric_lookup_ids(
+                    pg_table, where, query_keys, _METRIC_LOOKUP_MAX_QUERY_LENGTH, strict=strict
+                )
+                if not strict and len(ids) > 2:
                     return None
                 if not ids:
                     continue
@@ -519,7 +529,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             results.extend(row for row in rows.to_pylist() if metric_matches_exact_query(row, query_keys))
         # A storage index may change the order of equal matches. Use the
         # unindexed query for those ties, before resolving any subject paths.
-        if len(results) > 1:
+        if not strict and len(results) > 1:
             return None
         return self._enrich_with_subject_path(results)
 
@@ -1096,6 +1106,34 @@ class MetricRAG:
         except Exception as exc:  # noqa: BLE001 — retrieval must never fail on telemetry
             logger.debug(f"metric retrieval hook failed: {exc}")
 
+    def resolve_exact_metrics(self, query_text: str, subject_path: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Resolve identifiers in authorized scope. An ambiguous tail returns every candidate."""
+        name = normalize_metric_name(query_text)
+        if not name:
+            return []
+        conditions = self._discovery_conditions()
+        keys = metric_exact_query_keys(name)
+        rows = None
+        if keys and self._exact_index_enabled():
+            rows = self.storage.search_indexed_exact_metrics(keys, subject_path, conditions, strict=True)
+        if rows is None:
+            rows = self.storage.search_all_metrics(
+                subject_path=subject_path,
+                extra_conditions=conditions,
+                row_filter=lambda row: normalize_metric_name(row.get("name")) == name,
+            )
+        exact = [row for row in rows if normalize_metric_name(row.get("name")) == name]
+        return exact or self._tail_matches(name, subject_path, conditions)
+
+    def _tail_matches(self, name: str, subject_path: Optional[List[str]], conditions: List) -> List[Dict[str, Any]]:
+        if "." in name:
+            return []
+        return self.storage.search_all_metrics(
+            subject_path=subject_path,
+            extra_conditions=[*conditions, like("name", "*.*")],
+            row_filter=lambda row: normalize_metric_name(row.get("name")).rsplit(".", 1)[-1] == name,
+        )
+
     def _search_exact_metric_matches(
         self,
         query_text: str,
@@ -1111,14 +1149,16 @@ class MetricRAG:
                 try:
                     indexed = self.storage.search_indexed_exact_metrics(query_keys, subject_path, conditions)
                     if indexed is not None:
-                        return indexed
+                        return indexed or self._tail_matches(
+                            normalize_metric_name(query_text), subject_path, conditions
+                        )
                 except Exception as exc:
                     logger.debug("Unable to query metric lookup keys: %s", exc)
             return self.storage.search_all_metrics(
                 subject_path=subject_path,
                 extra_conditions=conditions,
                 row_filter=lambda row: metric_matches_exact_query(row, query_keys),
-            )
+            ) or self._tail_matches(normalize_metric_name(query_text), subject_path, conditions)
         except Exception as exc:  # pragma: no cover - defensive fallback
             logger.debug("Unable to run exact metric-name fallback: %s", exc)
             return []

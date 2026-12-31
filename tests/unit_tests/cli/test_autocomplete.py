@@ -15,6 +15,7 @@ NO MOCK EXCEPT LLM.
 
 from unittest.mock import MagicMock
 
+import pytest
 from prompt_toolkit.document import Document
 
 from datus.cli.autocomplete import (
@@ -1105,3 +1106,99 @@ class TestBangCompleter:
     def test_silent_without_bang_prefix(self):
         cli = _bang_cli(tools={"list_tables": _fake_tool("list_tables")})
         assert _complete(BangCompleter(cli), "list") == []
+
+
+def test_qualified_metric_round_trip_keeps_leaf_dots(real_agent_config, monkeypatch):
+    from datus.storage.metric.store import MetricRAG
+
+    rows = [{"subject_path": ["Sales", "Revenue"], "name": "orders.revenue", "description": "Total"}]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    metrics = completer.metric_completer
+    (key,) = metrics.fuzzy_match("revenue")
+    assert key == "Sales/Revenue/orders.revenue"
+    reference = "@Metrics " + metrics.format_path_for_completion(key)
+    assert reference == '@Metrics Sales.Revenue."orders.revenue"'
+    assert [c.text for c in metrics.get_completions(Document("revenue"), None)] == [reference.removeprefix("@Metrics ")]
+    assert [c.text for c in metrics.get_completions(Document('Sales.Revenue."orders.re'), None)] == ['"orders.revenue"']
+    _, matched, _, _ = completer.parse_at_context(reference)
+    assert [m.name for m in matched] == ["orders.revenue"]
+    (repeat,) = completer.get_completions(Document(reference), None)
+    assert reference[: repeat.start_position] + repeat.text == reference
+
+
+@pytest.mark.parametrize(
+    "typed, expected",
+    [
+        ("Sales.Revenue.orders.re", '"orders.revenue"'),
+        ("Sales.Revenue.orders.", '"orders.revenue"'),
+        ("orders.re", 'Sales.Revenue."orders.revenue"'),
+        ('Sales.Revenue."orders.re', '"orders.revenue"'),
+    ],
+)
+def test_qualified_metric_completion_replaces_entire_leaf(real_agent_config, typed, expected):
+    completer = AtReferenceCompleter(real_agent_config)
+    completer.metric_completer._apply_snapshot(
+        {"Sales": {"Revenue": {"orders.revenue": "Total", "orders_count": "Count"}}},
+        {"Sales/Revenue/orders.revenue": {}, "Sales/Revenue/orders_count": {}},
+        max_level=3,
+    )
+    text = f"Show @Metrics {typed}"
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.text == expected
+    assert text[: completion.start_position] + completion.text == 'Show @Metrics Sales.Revenue."orders.revenue"'
+
+
+def test_qualified_metric_without_subject_replaces_unquoted_suffix(real_agent_config):
+    completer = AtReferenceCompleter(real_agent_config)
+    completer.metric_completer._apply_snapshot({"orders.revenue": "Total"}, {"orders.revenue": {}}, max_level=1)
+    text = "@Metrics orders.re"
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.text == '"orders.revenue"'
+    assert text[: completion.start_position] + completion.text == '@Metrics "orders.revenue"'
+
+
+@pytest.mark.parametrize("parent", ["Finance", ""])
+def test_empty_quoted_metric_leaf_is_replaced(real_agent_config, parent):
+    completer = AtReferenceCompleter(real_agent_config)
+    leaves = {"revenue": "Total"}
+    prefix = f"{parent}." if parent else ""
+    completer.metric_completer._apply_snapshot({parent: leaves} if parent else leaves, {}, max_level=2 if parent else 1)
+    text = f'@Metrics {prefix}""'
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.start_position == -2
+    assert text[: completion.start_position] + completion.text == f'@Metrics {prefix}"revenue"'
+
+
+@pytest.mark.parametrize("suffix", list(".,;:!?)]}"))
+def test_metric_quoted_terminal_punctuation_round_trip(real_agent_config, monkeypatch, suffix):
+    from datus.storage.metric.store import MetricRAG
+
+    name = f"revenue{suffix}"
+    rows = [{"subject_path": ["Finance"], "name": leaf, "description": "Total"} for leaf in ("revenue", name)]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    reference = "@Metrics " + completer.metric_completer.format_path_for_completion(f"Finance/{name}")
+    _, matched, _, _ = completer.parse_at_context(reference)
+    assert [metric.name for metric in matched] == [name]
+    _, plain, _, _ = completer.parse_at_context(f"Check @Metrics Finance.{name}")
+    assert [metric.name for metric in plain] == ["revenue"]
+
+
+@pytest.mark.parametrize("root_first", [True, False])
+def test_root_metric_and_same_named_subject_coexist(real_agent_config, monkeypatch, root_first):
+    from datus.storage.metric.store import MetricRAG
+
+    root = {"subject_path": [], "name": "Finance", "description": "Root metric"}
+    child = {"subject_path": ["Finance"], "name": "revenue", "description": "Total"}
+    rows = [root, child] if root_first else [child, root]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    metrics = completer.metric_completer
+    metrics._ensure_loaded()
+    assert metrics.last_error is None
+    assert set(metrics.flatten_data) == {"Finance", "Finance/revenue"}
+    (completion,) = completer.get_completions(Document("@Metrics Finance."), None)
+    assert completion.text == '"revenue"'
+    _, matched, _, _ = completer.parse_at_context("@Metrics Finance")
+    assert [(metric.name, metric.subject_path) for metric in matched] == [("Finance", [])]

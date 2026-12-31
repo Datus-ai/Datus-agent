@@ -26,7 +26,7 @@ from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 from datus.tools.semantic_tools.metric_identity import metric_definitions, metric_uid, prepare_metric_uids
 from datus.utils.loggings import get_logger
-from datus.utils.ossie_format import upgrade_document
+from datus.utils.ossie_format import load_osi_yaml, upgrade_document
 
 logger = get_logger(__name__)
 
@@ -204,7 +204,7 @@ class SemanticModelWorkspace:
         with semantic_artifact_lock(target_path, load_before_lock=False):
             self.require_metric_revision(target_path)
             original_content = target_path.read_bytes()
-            document = yaml.safe_load(original_content)
+            document = load_osi_yaml(original_content)
             upgraded = upgrade_document(document)
             changed = prepare_metric_uids(document)
             if changed or upgraded:
@@ -217,7 +217,7 @@ class SemanticModelWorkspace:
                     # The replacement already succeeded. Rollback must use the committed bytes
                     # even if notification fails or observes a newer revision.
                     self.target_state.record_metric_touch(target_path, serialized.encode("utf-8"), changed)
-            return {metric["name"]: metric_uid(metric) for metric in metric_definitions(document).values()}
+            return {name: metric_uid(metric) for name, metric in metric_definitions(document).items()}
 
     @staticmethod
     def query_source_extensions(value: Any) -> list[dict[str, Any]]:

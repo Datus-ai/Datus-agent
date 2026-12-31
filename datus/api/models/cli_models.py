@@ -726,6 +726,9 @@ class ChatHistoryTurn(BaseModel):
 class ChatHistoryPageData(ChatHistoryData):
     """A bounded window of complete user turns, oldest to newest."""
 
+    last_call_input_tokens: int = Field(0, description="Last measured input occupancy, zero when invalidated")
+    context_length: int = Field(0, description="Window at measurement time, if known")
+    last_call_model: str = Field("", description="Model that reported this measurement")
     has_more: bool = False
     next_cursor: Optional[str] = None
     total_turns: int = 0

@@ -854,6 +854,7 @@ class AgenticNode(Node):
             int(last_call_output_tokens or 0),
             self._responses_in_request,
             self._request_model,
+            context_length=(self.context_length or 0) if last_call_input_tokens else 0,
         )
         self._context_state = state
         self._restored_context_used = state.last_call_input_tokens

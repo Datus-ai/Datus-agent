@@ -17,7 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import yaml
+from datus.utils.ossie_format import extension_entries, load_osi_yaml
 
 DATUS_VENDOR = "DATUS"
 TIME_GRAINS = ("day", "week", "month", "quarter", "year")
@@ -46,7 +46,7 @@ def load_document_source(path: str | Path) -> tuple[dict[str, Any], str]:
     model_path = Path(path)
     # Keep CRLF intact so the engine and the artifact digest use the same snapshot.
     text = model_path.read_bytes().decode("utf-8")
-    document = json.loads(text) if model_path.suffix.lower() == ".json" else yaml.safe_load(text)
+    document = json.loads(text) if model_path.suffix.lower() == ".json" else load_osi_yaml(text)
     if not isinstance(document, dict):
         raise TypeError(f"OSI model {str(model_path)!r} must contain one object")
     return document, text
@@ -69,6 +69,78 @@ def document_model_names(document: dict[str, Any]) -> list[str]:
     if name and not any(key in document for key in ("ontology", "ontology_ref", "concept_mappings")):
         return [name]
     return []
+
+
+def split_metric_name(name: str) -> tuple[str | None, str]:
+    """Parse an external identifier only when its declaration is unavailable."""
+    dataset, _, short = name.rpartition(".")
+    return dataset or None, short
+
+
+def iter_scoped_metrics(document: Any) -> Iterator[tuple[str | None, str, dict[str, Any], list[Any]]]:
+    """Carry the declaring dataset explicitly because YAML aliases can share a metric list."""
+    if not isinstance(document, dict):
+        return
+
+    def declarations(
+        owner: dict[str, Any], dataset_name: str | None
+    ) -> Iterator[tuple[str | None, str, dict[str, Any], list[Any]]]:
+        items = owner.get("metrics")
+        prefix = f"{dataset_name}." if dataset_name else ""
+        if isinstance(items, list):
+            for item in items:
+                name = item.get("name") if isinstance(item, dict) else None
+                if isinstance(name, str) and name.strip():
+                    yield dataset_name, prefix + name.strip(), item, items
+
+    yield from declarations(document, None)
+    datasets = document.get("datasets")
+    if isinstance(datasets, list):
+        for dataset in datasets:
+            name = dataset.get("name") if isinstance(dataset, dict) else None
+            if isinstance(name, str) and name.strip():
+                yield from declarations(dataset, name.strip())
+
+
+def iter_metrics(document: Any) -> Iterator[tuple[str, dict[str, Any], list[Any]]]:
+    """Yield full identifiers, declarations and their actual mutable owner lists."""
+    for _, name, metric, items in iter_scoped_metrics(document):
+        yield name, metric, items
+
+
+_NESTED_EXECUTION_KEYS = {"derive", "window", "lod", "fill_nulls_with", "time_dimension", "filter", "params"}
+
+
+def validate_declarations(model: dict, previous: Any = None) -> None:
+    """Permit unchanged legacy declarations only at their original scope."""
+    old = previous if isinstance(previous, dict) else {}
+    if not isinstance(model.get("datasets", []), list):
+        raise ValueError("datasets must be a list")
+    prior_datasets = {
+        d["name"]: d
+        for d in (old["datasets"] if isinstance(old.get("datasets"), list) else [])
+        if isinstance(d, dict) and isinstance(d.get("name"), str)
+    }
+    for dataset in model.get("datasets") or []:
+        if not isinstance(dataset, dict):
+            continue
+        name = str(dataset.get("name") or "")
+        if "." in name and prior_datasets.get(name) != dataset:
+            raise ValueError(f"Dataset declaration {name!r} cannot contain a dot ('.').")
+    prior = {(owner, name): metric for owner, name, metric, _ in iter_scoped_metrics(old)}
+    for owner, name, metric, _ in iter_scoped_metrics(model):
+        if "." in metric["name"] and prior.get((owner, name)) != metric:
+            raise ValueError(
+                f"Metric declaration {name!r} cannot contain a dot ('.'). Pass a short name and dataset separately."
+            )
+        if owner is not None:
+            keys = _NESTED_EXECUTION_KEYS.intersection(metric)
+            for payload in _datus_payloads(metric):
+                keys.update(_NESTED_EXECUTION_KEYS.intersection(payload))
+            if keys:
+                raise ValueError(
+                    f"{name}: unsupported dataset-scoped execution extensions: {', '.join(sorted(keys))}. Use an explicit expression."
+                )
 
 
 def iter_named_nodes(
@@ -95,9 +167,8 @@ def iter_named_nodes(
                     str(relationship.get("name") or "<unnamed-relationship>"),
                     relationship,
                 )
-        for metric in model.get("metrics") or []:
-            if isinstance(metric, dict):
-                yield "metric", str(metric.get("name") or "<unnamed-metric>"), metric
+        for name, metric, _ in iter_metrics(model):
+            yield "metric", name, metric
 
 
 def decode_extension_data(raw: Any) -> dict[str, Any]:
@@ -112,21 +183,21 @@ def decode_extension_data(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def datus_payload(node: dict[str, Any]) -> dict[str, Any]:
-    """Return the first DATUS payload, matching the native engine."""
-
-    from datus.utils.ossie_format import extension_entries
-
+def _datus_payloads(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
     extensions = extension_entries(node) or []
     if isinstance(extensions, dict):
         extensions = [extensions]
     for extension in extensions:
         if not isinstance(extension, dict):
             continue
-        if str(extension.get("vendor_name") or "").upper() != DATUS_VENDOR:
+        if str(extension.get("vendor_name") or "").strip().upper() != DATUS_VENDOR:
             continue
-        return decode_extension_data(extension.get("data"))
-    return {}
+        yield decode_extension_data(extension.get("data"))
+
+
+def datus_payload(node: dict[str, Any]) -> dict[str, Any]:
+    """Return the first DATUS payload, matching the native engine."""
+    return next(_datus_payloads(node), {})
 
 
 def metric_payloads(document: dict[str, Any]) -> dict[str, dict[str, Any]]:

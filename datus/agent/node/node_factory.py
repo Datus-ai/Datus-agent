@@ -8,18 +8,176 @@ Shared factory functions for creating interactive agentic nodes and their inputs
 Used by CLI print mode and interactive REPL to avoid duplicating node creation logic.
 """
 
+from functools import cache
 from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from datus.schemas.at_context import AtContextInput, apply_at_context
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
+from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 from datus.utils.node_utils import validate_node_class
 
 if TYPE_CHECKING:
+    from datus.agent.agent_registry import ResolvedAgentDefinition
+    from datus.agent.node.agentic_node import AgenticNode
     from datus.configuration.agent_config import AgentConfig
 
 
 logger = get_logger(__name__)
+
+
+@cache
+def _interactive_node_classes() -> dict[str, type["AgenticNode"]]:
+    """Resolve declared capabilities without constructing nodes or opening sessions."""
+    from datus.agent.node.analytics_agentic_node import AnalyticsBuilderAgenticNode, AnalyticsExplorerAgenticNode
+    from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
+    from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
+    from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+    from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
+    from datus.agent.node.explore_agentic_node import ExploreAgenticNode
+    from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
+    from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
+    from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
+    from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
+    from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
+    from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
+    from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
+    from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
+
+    return {
+        "analytics_builder": AnalyticsBuilderAgenticNode,
+        "analytics_explorer": AnalyticsExplorerAgenticNode,
+        "ask_dashboard": AskDashboardAgenticNode,
+        "ask_metrics": AskMetricsAgenticNode,
+        "ask_report": AskReportAgenticNode,
+        "chat": ChatAgenticNode,
+        "configurable": ConfigurableAgenticNode,
+        "decision_analysis": DecisionAnalysisAgenticNode,
+        "explore": ExploreAgenticNode,
+        "feedback": FeedbackAgenticNode,
+        "gen_job": GenJobAgenticNode,
+        "gen_skill": SkillCreatorAgenticNode,
+        "gen_sql": GenSQLAgenticNode,
+        "gen_sql_summary": SqlSummaryAgenticNode,
+        "gen_table": GenTableAgenticNode,
+        "gen_visual_dashboard": GenVisualDashboardAgenticNode,
+        "gen_visual_report": GenVisualReportAgenticNode,
+        "ontology_analyst": OntologyAnalystAgenticNode,
+        "semantic_modeling": SemanticModelingAgenticNode,
+    }
+
+
+def _resolve_interactive_kind(name: str, declared: str | None) -> str:
+    """Preserve dispatch order: some built-ins match only by name, others also accept aliases."""
+    validate_node_class(declared, name)
+    kind = declared or name
+    if kind in {"decision_analysis", "analytics_explorer", "analytics_builder"}:
+        return kind
+    if name in {"semantic_modeling", "gen_sql_summary"}:
+        return name
+    if "gen_table" in (name, declared):
+        return "gen_table"
+    if name == "gen_job":
+        return name
+    for kind in (
+        "ontology_analyst",
+        "ask_metrics",
+        "gen_visual_report",
+        "gen_visual_dashboard",
+        "explore",
+        "gen_skill",
+    ):
+        if kind in (name, declared):
+            return kind
+    if name == "feedback":
+        return name
+    for kind in ("ask_report", "ask_dashboard"):
+        if kind in (name, declared):
+            return kind
+    # Only an unnamed turn selects ChatAgenticNode. Named chat aliases use SQL.
+    return "gen_sql"
+
+
+def _resolve_interactive_node(
+    name: str, agent_config: "AgentConfig"
+) -> tuple[str, str | None, Optional["ResolvedAgentDefinition"]]:
+    from datus.agent.agent_registry import resolve_configurable_agent
+
+    definition = resolve_configurable_agent(name, agent_config)
+    if definition is not None:
+        return "configurable", None, definition
+    declared = _resolve_node_class_type(name, agent_config)
+    return _resolve_interactive_kind(name, declared), declared, None
+
+
+def supports_interactive_plan_mode(name: str, agent_config: "AgentConfig") -> bool:
+    """Resolve a named agent without constructing a node, session or tool instances."""
+    try:
+        kind, _, definition = _resolve_interactive_node(name, agent_config)
+        if definition is not None:
+            from datus.agent.node.configurable_scope import ConfigurableScope
+            from datus.agent.node.configurable_tools import resolve_native_tool_ids
+            from datus.agent.semantic_authoring_session import requests_semantic_authoring
+
+            writer = "filesystem_tools.write_file"
+            tools = resolve_native_tool_ids(definition.spec.tools)
+            # Semantic authoring replaces the filesystem with one that excludes raw writes.
+            if writer not in tools or requests_semantic_authoring(tools):
+                return False
+
+            scope = ConfigurableScope(definition.spec, agent_config)
+            # New drafts use an eight-hex-digit filename. Check scope without creating a file.
+            scope.require_tool_scope(writer, {"path": str(scope.root / ".datus/plans/0123abcd.md")})
+            return True
+
+        node = agent_config.sub_agent_config(name) or {}
+        return supports_plan_mode(kind, node.get("tools"))
+    except (DatusException, TypeError, ValueError):
+        # One invalid definition must not prevent discovery of the other agents.
+        return False
+
+
+def supports_plan_mode(
+    node_type: str, tools: str | list[str] | tuple[str, ...] | None = None, *, subagent_name: str | None = None
+) -> bool:
+    """Whether a directly selected node can start a plan. Runtime permission checks still apply."""
+    from datus.tools.registry.subagent_policy import resolve_tools, tool_patterns
+
+    # Configurable agents need a resolved definition. The built-in decision agent
+    # selects only filesystem reads and cannot write a plan draft.
+    if node_type == "configurable":
+        return False
+    if subagent_name:
+        try:
+            node_type = _resolve_interactive_kind(subagent_name, node_type)
+        except ValueError:
+            return False
+    if node_type == "decision_analysis":
+        return False
+
+    cls = _interactive_node_classes().get(node_type)
+    if cls is None or not cls.ALLOW_PLAN_MODE or cls.FILESYSTEM_READ_ONLY:
+        return False
+
+    # A new draft needs write_file. edit_file alone only works on an existing, nonempty draft.
+    if node_type == "analytics_builder":
+        return bool(resolve_tools(node_type, ["filesystem_tools.write_file"], configured=tools))
+
+    patterns = tool_patterns(tools)
+    filesystem = {p for p in patterns if p.partition(".")[0] == "filesystem_tools"}
+    if node_type == "gen_sql":
+        # GenSQL adds filesystem_tools.* unless a filesystem selection overrides it.
+        return not filesystem or bool(
+            filesystem & {"filesystem_tools", "filesystem_tools.*", "filesystem_tools.write_file"}
+        )
+    if node_type == "chat":
+        # Chat selects whole families even for individual method patterns.
+        return not patterns or bool(filesystem)
+    return True
 
 
 def _configured_agentic_node_names(agent_config: "AgentConfig") -> frozenset[str]:
@@ -87,25 +245,22 @@ def create_interactive_node(
             reaches the terminal or the print-mode JSON stream.
     """
     if subagent_name:
-        from datus.agent.agent_registry import resolve_configurable_agent
-
-        definition = resolve_configurable_agent(subagent_name, agent_config)
+        kind, node_class_type, definition = _resolve_interactive_node(subagent_name, agent_config)
         if definition is not None:
             from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 
             return ConfigurableAgenticNode(
                 node_id=node_id if node_id is not None else f"{subagent_name}{node_id_suffix}",
                 description=definition.spec.description,
+                definition=definition,
                 agent_config=agent_config,
                 node_name=subagent_name,
                 execution_mode=execution_mode,
                 scope=scope,
                 session_id=session_id,
             )
-        node_class_type = _resolve_node_class_type(subagent_name, agent_config)
-        validate_node_class(node_class_type, subagent_name)
 
-        if (node_class_type or subagent_name) == "decision_analysis":
+        if kind == "decision_analysis":
             from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
 
             return DecisionAnalysisAgenticNode(
@@ -118,7 +273,6 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        kind = node_class_type or subagent_name
         if kind in {"analytics_explorer", "analytics_builder"}:
             from datus.agent.node.analytics_agentic_node import (
                 AnalyticsBuilderAgenticNode,
@@ -137,14 +291,14 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        if subagent_name == "semantic_modeling":
+        if kind == "semantic_modeling":
             from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
             return SemanticModelingAgenticNode(
                 agent_config=agent_config, execution_mode=execution_mode, scope=scope, session_id=session_id
             )
 
-        elif subagent_name == "gen_sql_summary":
+        elif kind == "gen_sql_summary":
             from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
 
             return SqlSummaryAgenticNode(
@@ -155,7 +309,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "gen_table" or node_class_type == "gen_table":
+        elif kind == "gen_table":
             from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
 
             return GenTableAgenticNode(
@@ -166,14 +320,14 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "gen_job":
+        elif kind == "gen_job":
             from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 
             return GenJobAgenticNode(
                 agent_config=agent_config, execution_mode=execution_mode, scope=scope, session_id=session_id
             )
 
-        elif subagent_name == "ontology_analyst" or node_class_type == "ontology_analyst":
+        elif kind == "ontology_analyst":
             from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
             from datus.configuration.node_type import NodeType
 
@@ -190,7 +344,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "ask_metrics" or node_class_type == "ask_metrics":
+        elif kind == "ask_metrics":
             from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
             from datus.configuration.node_type import NodeType
 
@@ -207,7 +361,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "gen_visual_report" or node_class_type == "gen_visual_report":
+        elif kind == "gen_visual_report":
             from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
 
             return GenVisualReportAgenticNode(
@@ -223,7 +377,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "gen_visual_dashboard" or node_class_type == "gen_visual_dashboard":
+        elif kind == "gen_visual_dashboard":
             from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
 
             return GenVisualDashboardAgenticNode(
@@ -239,7 +393,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "explore" or node_class_type == "explore":
+        elif kind == "explore":
             # Wire the read-only `explore` sub-agent into the interactive
             # path. `ExploreAgenticNode` is a first-class node type (see
             # datus/configuration/node_type.py TYPE_EXPLORE) that exposes
@@ -261,7 +415,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "gen_skill" or node_class_type == "gen_skill":
+        elif kind == "gen_skill":
             from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 
             return SkillCreatorAgenticNode(
@@ -277,7 +431,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "feedback":
+        elif kind == "feedback":
             from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
 
             return FeedbackAgenticNode(
@@ -287,7 +441,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "ask_report" or node_class_type == "ask_report":
+        elif kind == "ask_report":
             from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
             from datus.configuration.node_type import NodeType
 
@@ -309,7 +463,7 @@ def create_interactive_node(
                 session_id=session_id,
             )
 
-        elif subagent_name == "ask_dashboard" or node_class_type == "ask_dashboard":
+        elif kind == "ask_dashboard":
             from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
             from datus.configuration.node_type import NodeType
 

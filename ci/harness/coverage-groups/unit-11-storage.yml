@@ -16,6 +16,7 @@ execution:
       targets:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
+        - tests/unit_tests/cli/test_autocomplete.py
         - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
@@ -47,6 +48,7 @@ execution:
       paths:
         - datus/storage/semantic_model/
       targets:
+        - tests/unit_tests/agent/node/test_semantic_modeling_agentic_node.py
         - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/api/
         - tests/unit_tests/cli/

@@ -708,6 +708,7 @@ class ChatTaskManager:
         ):
             raise ValueError("Completed-task TTL and replay limits must be non-negative")
         self._tasks: Dict[str, ChatTask] = {}
+        self._compacting: dict[str, Optional[str]] = {}
         self._completed_tasks: Dict[str, ChatTask] = {}
         self._default_source = default_source
         self._default_interactive = default_interactive
@@ -899,7 +900,7 @@ class ChatTaskManager:
         # Metadata resolution above can overlap application shutdown.
         if self._closed:
             raise RuntimeError("ChatTaskManager is shut down")
-        if session_id in self._tasks:
+        if session_id in self._tasks or session_id in self._compacting:
             raise ValueError(f"A task is already running for session {session_id}")
 
         # Placeholder — asyncio_task set immediately after
@@ -962,9 +963,24 @@ class ChatTaskManager:
 
         return False
 
+    def try_begin_compaction(self, session_id: str, user_id: Optional[str]) -> bool:
+        """Reserve on the same event loop and registry as start_chat, without yielding."""
+        if self._closed or session_id in self._tasks or session_id in self._compacting:
+            return False
+        self._compacting[session_id] = user_id
+        return True
+
+    def end_compaction(self, session_id: str, *, rewritten: bool) -> None:
+        owner = self._compacting.pop(session_id)
+        # Reopening immediately calls /resume after /history/page. A buffered
+        # pre-rewrite end event would resurrect the invalidated measurement.
+        previous = self._completed_tasks.get(session_id)
+        if rewritten and previous is not None and previous.user_id == owner:
+            self._completed_tasks.pop(session_id)
+
     def has_active_tasks(self) -> bool:
         """Return True if any task is still running."""
-        return any(
+        return bool(self._compacting) or any(
             t.status == "running" or (t.asyncio_task is not None and not t.asyncio_task.done())
             for t in self._tasks.values()
         )
@@ -972,6 +988,8 @@ class ChatTaskManager:
     def is_session_busy(self, session_id: str, user_id: Optional[str]) -> bool:
         """Include terminal tasks until their final writes have drained."""
         task = self._tasks.get(session_id)
+        if session_id in self._compacting:
+            return self._compacting[session_id] == user_id
         return task is not None and task.user_id == user_id
 
     def get_task(self, session_id: str) -> Optional[ChatTask]:

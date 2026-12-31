@@ -24,7 +24,7 @@ from datus.tools.semantic_tools.dosi.model import (
 )
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_author import MetricAuthor
-from datus.utils.ossie_format import DIALECTS, LEGACY_DIALECTS
+from datus.utils.ossie_format import DIALECTS, LEGACY_DIALECTS, load_osi_yaml
 
 
 class DosiAuthoringError(SemanticCoreException):
@@ -97,7 +97,9 @@ def materialize_derived_metric_expressions(
             "Install a build that supports derived metric materialization or supply expression explicitly."
         )
 
-    metrics = {metric["name"]: metric for metric in document["metrics"] if isinstance(metric.get("name"), str)}
+    metrics = {
+        metric["name"]: metric for metric in document.get("metrics") or [] if isinstance(metric.get("name"), str)
+    }
     legacy = document.get("version") == "0.2.0.dev0"
     targets: dict[str, list[str]] = {}
     for name in metric_names:
@@ -153,7 +155,7 @@ def materialize_derived_metric_expressions(
 
 def validate_derived_metric_dialects(document: dict[str, Any]) -> str | None:
     """Check target-specific derive equivalence even with legacy planner selection."""
-    metrics = {metric["name"]: metric for metric in document["metrics"]}
+    metrics = {metric["name"]: metric for metric in document.get("metrics") or []}
     targets: dict[str, set[str]] = {}
     for name, metric in metrics.items():
         if datus_payload(metric).get("derive"):
@@ -215,7 +217,7 @@ def dosi_validation_text_payload(
     """Validate source text and always return structured document issues."""
 
     try:
-        document = yaml.safe_load(model_text)
+        document = load_osi_yaml(model_text)
     except yaml.YAMLError as exc:
         return _invalid_document_payload("invalid_yaml", str(exc))
     if not isinstance(document, dict):

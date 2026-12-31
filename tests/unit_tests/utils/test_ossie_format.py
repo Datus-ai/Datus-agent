@@ -27,6 +27,7 @@ def test_upgrade_preserves_opaque_fields_and_scoped_metrics_on_repeat():
     }
     model = {"version": "0.2.0.dev0", "datasets": [{"metrics": [metric]}]}
     assert upgrade_document(model)
+    metric = model["datasets"][0]["metrics"][0]
     assert metric["nonportable_extensions"][0]["data"] == opaque
     assert metric["ai_context"] == opaque
     assert metric["expression"]["dialects"][0] == {"dialect": "CUSTOM_DB", "expression": "vendor_fn()"}

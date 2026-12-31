@@ -30,9 +30,11 @@ from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEdit
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_contract, tool_definition
+from datus.tools.semantic_tools.dosi.model import iter_metrics
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
+from datus.utils.ossie_format import load_osi_yaml
 
 logger = get_logger(__name__)
 
@@ -165,6 +167,10 @@ class SemanticAuthoringSession:
         self._turn_condition = Condition()
         self._turn_closed = False
         self._active_deletions = 0
+        self._active_restores = 0
+        self.exhausted = False
+        self.resume_target: Callable[[str, str], bool] | None = None
+        self.allow_validation_resume: Callable[[], bool] | bool = True
         self.delete_target_allowed = False
         self._host_has_net_changes = host_has_net_changes or self.has_net_changes
         self._submitted_delivery: tuple[dict[str, Any], DeliveryRevision] | None = None
@@ -250,7 +256,7 @@ class SemanticAuthoringSession:
             # Reject before locking a discarded draft path. The artifact lock
             # can create missing directories and load a legacy model.
             self.semantic_model_workspace.resolve_target = self.resolve_edit_target
-            self.semantic_model_workspace.write_precondition = self.semantic_plan_file_tool.require_open_turn
+            self.semantic_model_workspace.write_precondition = self.require_open_mutation
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
@@ -356,9 +362,19 @@ class SemanticAuthoringSession:
         self, name: str, datasource: str | None = None, *, semantic_model_file: str = ""
     ) -> FuncToolResult | None:
         state = self.osi_target_state
-        if semantic_model_file and not state.artifact_deleted:
+        selector = semantic_model_file or state.selected_path
+        if selector and not state.artifact_deleted:
             try:
-                self.osi_target_tools.resolve_target(semantic_model_file)
+                allow_resume = self.allow_validation_resume
+                if (
+                    name in _TARGET_REQUIRED_TOOLS
+                    and self.resume_target
+                    and (not datasource or datasource == self.agent_config.current_datasource)
+                    and (allow_resume() if callable(allow_resume) else bool(allow_resume))
+                ):
+                    self.resume_target(selector, "")
+                if semantic_model_file:
+                    self.osi_target_tools.resolve_target(semantic_model_file)
             except (ValueError, OSError) as exc:
                 return FuncToolResult(success=0, error=str(exc), result={"code": "semantic_model_target_invalid"})
         if state.selected is None:
@@ -477,6 +493,7 @@ class SemanticAuthoringSession:
         }
 
     def begin_turn(self) -> None:
+        self.exhausted = False
         self.semantic_plan_file_tool.reset_turn()
         self.generation_evidence.reset()
         self.osi_target_state.reset()
@@ -604,8 +621,13 @@ class SemanticAuthoringSession:
             return FuncToolResult(success=0, error=f"Cannot bind delivery to the current draft: {exc}")
         return FuncToolResult(result={"status": status})
 
-    def mutation_guard(self, path: Path) -> None:
+    def require_open_mutation(self) -> None:
         self.semantic_plan_file_tool.require_open_turn()
+        if self.exhausted:
+            raise ValueError("Semantic authoring is closed for this turn.")
+
+    def mutation_guard(self, path: Path) -> None:
+        self.require_open_mutation()
         if self._reconciled_sha256:
             raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
         if self.osi_target_state.selected is None and self._missing_target_guidance is not None:
@@ -642,11 +664,25 @@ class SemanticAuthoringSession:
                 self._active_deletions -= 1
                 self._turn_condition.notify_all()
 
+    @contextmanager
+    def restore_admission(self) -> Iterator[None]:
+        with self._turn_condition:
+            self.require_open_mutation()
+            if self._turn_closed or self._reconciled_sha256:
+                raise ValueError("Semantic authoring is closed for this turn.")
+            self._active_restores += 1
+        try:
+            yield
+        finally:
+            with self._turn_condition:
+                self._active_restores -= 1
+                self._turn_condition.notify_all()
+
     def close_turn_for_rollback(self) -> None:
         # Cancelling asyncio.to_thread does not stop its worker.
         with self._turn_condition:
             self._turn_closed = True
-            self._turn_condition.wait_for(lambda: not self._active_deletions)
+            self._turn_condition.wait_for(lambda: not self._active_deletions and not self._active_restores)
 
     def _invalidate_catalog(self) -> None:
         self.osi_target_tools.invalidate_inventory()
@@ -735,10 +771,13 @@ class SemanticAuthoringSession:
         return self.osi_target_tools.list_existing_osi_semantic_models()
 
     def resolve_edit_target(self, path: Path, create_model_name: str = "") -> None:
-        self.semantic_plan_file_tool.require_open_turn()
+        self.require_open_mutation()
         if self._reconciled_sha256:
             raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
-        self.osi_target_tools.resolve_target(str(path), model_name=create_model_name, creating=bool(create_model_name))
+        if self.resume_target and not self._active_deletions and (not create_model_name or not path.exists()):
+            self.resume_target(str(path), create_model_name)
+        creating = bool(create_model_name) and not self.osi_target_state.is_resumed_creation(path, create_model_name)
+        self.osi_target_tools.resolve_target(str(path), model_name=create_model_name, creating=creating)
 
     def resolve_plan_target(self, semantic_model_file: str, model_name: str) -> None:
         self.osi_target_tools.resolve_target(semantic_model_file, model_name=model_name, allow_new=True)
@@ -798,6 +837,22 @@ class SemanticAuthoringSession:
             semantic_model_file: Exact existing model path. Supply this or semantic_model_name.
             semantic_model_name: Exact existing name; when both selectors are supplied they must agree.
         """
+        if (
+            self.resume_target
+            and self.osi_target_state.selected is None
+            and (semantic_model_file or semantic_model_name)
+        ):
+            try:
+                if self.resume_target(semantic_model_file, semantic_model_name):
+                    return FuncToolResult(
+                        result={
+                            "status": "bound",
+                            "semantic_model_file": self.osi_target_state.selected["semantic_model_file"],
+                            "semantic_model_name": self.osi_target_state.selected["semantic_model_name"],
+                        }
+                    )
+            except (ValueError, OSError) as exc:
+                return FuncToolResult(success=0, error=str(exc))
         with self.osi_target_tools.selection_lock:
             selected = self._target_already_selected()
             if selected is not None:
@@ -847,14 +902,13 @@ class SemanticAuthoringSession:
         if not content:
             return []
         try:
-            document = yaml.safe_load(content.decode("utf-8"))
+            document = load_osi_yaml(content.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError) as exc:
             raise RuntimeError(f"Cannot inspect semantic-model metrics for scope enforcement: {exc}") from exc
         models = [document] if isinstance(document, dict) and "datasets" in document else None
         if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
             return []
-        metrics = models[0].get("metrics") or []
-        return metrics if isinstance(metrics, list) else []
+        return [(name, metric) for name, metric, _ in iter_metrics(document)]
 
     def _enforce_authoring_scope(self) -> None:
         """Reject and roll back metric mutations made during a datasets-only run."""
@@ -953,7 +1007,7 @@ class SemanticAuthoringSession:
             "semantic_model_file": public_path,
             "semantic_model_name": model_name,
             "artifact_sha256": hashlib.sha256(content).hexdigest(),
-            "document": yaml.safe_load(content),
+            "document": load_osi_yaml(content),
             "business_validation": self.generation_evidence.business_verification_summary(resolved),
             "changed": self._target_was_mutated(),
         }

@@ -7,6 +7,7 @@ import re
 
 import dosi_engine
 import pytest
+import yaml
 
 from datus.tools.semantic_tools.metric_identity import ensure_metric_uid, metric_uid, prepare_metric_uids
 
@@ -144,3 +145,139 @@ def test_native_dosi_accepts_host_identity_metadata():
     }
     result = dosi_engine.validate(json.dumps(document))
     assert result["valid"], result
+
+
+def test_shop_anchors_detach_per_metric_without_a_format_upgrade():
+    from datus.tools.semantic_tools.dosi.model import iter_metrics, legacy_window_findings, metric_payloads
+    from datus.tools.semantic_tools.osi_document import _parse_osi_metadata
+    from datus.utils.ossie_format import load_osi_yaml, upgrade_document
+
+    text = """version: 0.3.0.dev0
+name: shop
+metrics: &totals
+- &count
+  name: customer_count
+  expression: {sql: "COUNT(customer_id)"}
+  display_name: ON
+  extended_metadata: {hidden: true}
+  nonportable_extensions:
+  - vendor_name: DATUS
+    data: {unit: people}
+datasets:
+- name: orders
+  source: orders
+  metrics: *totals
+- name: returns
+  source: returns
+  metrics:
+  - *count
+  - name: amount
+    display_name: 001
+    nonportable_extensions:
+    - vendor_name: DATUS
+      data: {offset_window: 1}
+- name: customers
+  source: customers
+"""
+    model = yaml.safe_load(text)
+    assert upgrade_document(model) is False
+    expected = ["customer_count", "orders.customer_count", "returns.customer_count", "returns.amount"]
+    assert prepare_metric_uids(model) == expected
+    assert len({metric_uid(m) for _, m, _ in iter_metrics(model)}) == 4
+    model["datasets"][0]["metrics"][0]["expression"]["sql"] = "COUNT(*)"
+    model["datasets"][1]["metrics"].pop(0)
+    assert model["metrics"][0]["expression"]["sql"] == "COUNT(customer_id)"
+    assert [name for name, _, _ in iter_metrics(model)] == [expected[0], expected[1], expected[3]]
+    parsed = load_osi_yaml(text)
+    assert list(metric_payloads(parsed)) == expected
+    assert legacy_window_findings(parsed) == [
+        {"carrier": "metric", "name": "returns.amount", "keys": ["offset_window"]}
+    ]
+    projected = _parse_osi_metadata(parsed).metrics
+    assert [(m.name, m.display_name, m.is_hidden) for m in projected] == [
+        (name, "ON", True) for name in expected[:3]
+    ] + [(expected[3], "001", False)]
+    assert projected[1].dataset == "orders" and projected[1].datasets == ["orders"]
+    assert "metrics" not in parsed["datasets"][2]
+    duplicated = load_osi_yaml(text.replace("unit: people", f"uid: {UID}"))
+    with pytest.raises(ValueError, match="Duplicate metric uid"):
+        prepare_metric_uids(duplicated)
+
+
+def test_shared_metric_list_projects_each_declaring_dataset():
+    from datus.tools.semantic_tools.osi_document import _parse_osi_metadata
+
+    model = yaml.safe_load("""
+name: shop
+datasets:
+  - name: orders
+    source: orders
+    metrics: &shared
+      - {name: total_amount, expression: {sql: "SUM(amount)"}}
+  - name: returns
+    source: returns
+    metrics: *shared
+""")
+    assert model["datasets"][0]["metrics"] is model["datasets"][1]["metrics"]
+    metrics = _parse_osi_metadata(model).metrics
+    assert [(m.name, m.dataset, m.datasets) for m in metrics] == [
+        ("orders.total_amount", "orders", ["orders"]),
+        ("returns.total_amount", "returns", ["returns"]),
+    ]
+
+
+def test_shared_root_metric_list_still_enforces_nested_execution_boundary():
+    from datus.tools.semantic_tools.dosi.model import validate_declarations
+
+    model = yaml.safe_load("""
+metrics: &shared
+  - name: total
+    expression: {sql: "COUNT(*)"}
+    nonportable_extensions: [{vendor_name: DATUS, data: {fill_nulls_with: 0}}]
+datasets:
+  - {name: orders, source: orders, metrics: *shared}
+""")
+    assert model["metrics"] is model["datasets"][0]["metrics"]
+    with pytest.raises(ValueError, match=r"orders\.total: .*fill_nulls_with"):
+        validate_declarations(model)
+
+
+def test_qualified_uid_moves_and_case_conflicts_are_document_wide():
+    from datus.tools.semantic_tools.dosi.model import iter_metrics, split_metric_name
+    from datus.tools.semantic_tools.metric_identity import metric_definitions, validate_metric_uids
+
+    old = {
+        "datasets": [{"name": "orders", "metrics": [_metric()]}, {"name": "returns", "metrics": [_metric("b" * 24)]}]
+    }
+    assert split_metric_name("orders.revenue") == ("orders", "revenue")
+    assert split_metric_name("revenue") == (None, "revenue")
+    moved = {"metrics": [_metric()], "datasets": [{"name": "Returns", "metrics": [{"name": "Revenue"}]}]}
+    assert prepare_metric_uids(moved, old) == ["Returns.Revenue"]
+    assert {name: metric_uid(item) for name, item in metric_definitions(moved).items()} == {
+        "revenue": UID,
+        "Returns.Revenue": "b" * 24,
+    }
+    moved["datasets"].append({"name": "returns", "metrics": [{"name": "revenue"}]})
+    with pytest.raises(ValueError, match="Metric name conflict"):
+        validate_metric_uids(moved)
+    malformed = {
+        "metrics": 42,
+        "datasets": [None, {"name": "a", "metrics": [None, {}, {"name": 3}]}, {"metrics": [_metric()]}],
+    }
+    original = copy.deepcopy(malformed)
+    assert list(iter_metrics(malformed)) == [] and malformed == original
+
+
+def test_cross_file_identity_conflicts_only_on_same_qualified_name(tmp_path):
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    paths = [str((tmp_path / name).resolve()) for name in ["sales.yml", "refunds.yml"]]
+    candidates = {
+        paths[0]: {"name": "sales", "datasets": [{"name": "orders", "metrics": [{"name": "total"}]}]},
+        paths[1]: {"name": "refunds", "datasets": [{"name": "returns", "metrics": [{"name": "TOTAL"}]}]},
+    }
+    assert DosiRuntime._cross_file_identity_issues(paths, candidate_documents=candidates) == []
+    candidates[paths[1]]["datasets"][0]["name"] = "Orders"
+    (issue,) = DosiRuntime._cross_file_identity_issues(paths, candidate_documents=candidates, disclose_paths=False)
+    assert issue.location == "metrics" and "Orders.TOTAL" in issue.message
+    assert str(tmp_path) not in issue.message
