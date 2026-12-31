@@ -430,7 +430,14 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
             where=f"scores.product = '{product}'",
         ),
     )
-    studio_model = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
+    binding = query_tool.runtime.artifact_metric_binding("score_total")
+    studio_model = Path(binding["model_path"])
+    # A caller can modify its returned list without changing the shared
+    # routing metadata used by a later artifact binding.
+    expected_datasets = binding["datasets"].copy()
+    assert expected_datasets
+    binding["datasets"].clear()
+    assert query_tool.runtime.artifact_metric_binding("score_total")["datasets"] == expected_datasets
     # The Studio model as published. Dosi upgraded this copy of the 0.2 fixture
     # in place the first time it loaded it, before the recipe was saved.
     published_model = studio_model.read_text(encoding="utf-8")
