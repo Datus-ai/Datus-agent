@@ -615,7 +615,9 @@ class DosiRuntime:
             raise SemanticCoreException("Metric is absent from the compiled model")
         return {
             "datasets": list(metric.datasets),
-            "model_path": path,
+            # Shared handles are keyed by resolved path, independent of which
+            # runtime opened the engine first. Resolve off the event loop here.
+            "model_path": str(Path(path).resolve()),
             "model_revision": catalog.model_identity[1],
             "datasource": self.datasource or handle.profile_name or "default",
         }

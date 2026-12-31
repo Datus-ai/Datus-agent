@@ -295,7 +295,8 @@ Require a complete monthly series: check the template range and limit, and fetch
 if truncation cannot be ruled out. A matching row count alone cannot establish complete coverage.
 
 For one row per month, adapt `row.month` to the actual time column. Normalize month keys
-(`YYYY-MM` or `YYYY-MM-01`) without local time conversion. Keep original rows for export, including
+(`YYYY-MM`, `YYYY-MM-01`, or ISO month-start midnight timestamps with optional offsets)
+using the written calendar month without timezone conversion. Keep original rows for export, including
 zero and null values. Pass null for the latest available month.
 
 ```js
@@ -308,7 +309,14 @@ function monthlyTrend(query, selected) {
 }
 
 function rollingYear(rows, selected) {
-  const monthKey = value => /^([0-9]{4}-(?:0[1-9]|1[0-2]))(?:-01)?$/.exec(value)?.[1];
+  const monthKey = value => {
+    if (typeof value !== 'string') return undefined;
+    const [date, time, ...extra] = value.split('T');
+    if (extra.length) return undefined;
+    if (time === undefined) return /^([0-9]{4}-(?:0[1-9]|1[0-2]))(?:-01)?$/.exec(date)?.[1];
+    if (!/^00:00:00(?:[.]0+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?$/.test(time)) return undefined;
+    return /^([0-9]{4}-(?:0[1-9]|1[0-2]))-01$/.exec(date)?.[1];
+  };
   const byMonth = new Map();
   for (const row of rows) {
     const key = monthKey(row.month);

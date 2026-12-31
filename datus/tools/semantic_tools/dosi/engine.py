@@ -594,7 +594,8 @@ class _EngineRevision:
         self.model_names = tuple(document_model_names(document))
         # Inside the same before/after signature check as the engine build.
         # Hash raw bytes because model snapshots preserve original line endings.
-        self.model_identity = (model_file, hashlib.sha256(Path(model_file).read_bytes()).hexdigest())
+        path = Path(model_file).resolve()
+        self.model_identity = (str(path), hashlib.sha256(path.read_bytes()).hexdigest())
         self._catalog: MetricCatalog | None = None
         self._lock = threading.Lock()
 

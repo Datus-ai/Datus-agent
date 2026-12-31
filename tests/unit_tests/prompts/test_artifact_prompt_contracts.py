@@ -357,6 +357,17 @@ assert.equal(monthlyTrend(refreshed, null).rows[11].value, 0);
 const latest = view.rows;
 assert.deepEqual(latest.map(r => r.value), [12,13,14,15,16,17,18,19,20,21,22,23]);
 const dates = rows.map(r => ({...r, month:r.month+'-01'}));
+for (const time of ['T00:00:00', 'T00:00:00Z', 'T00:00:00.000+08:00', 'T00:00:00-05:30']) {
+  const timestamps = dates.map(r => ({...r, month:r.month+time}));
+  const original = JSON.stringify(timestamps);
+  const series = monthlyTrend({data:{rows:timestamps, row_count:24}}, '2025-01-01'+time);
+  assert.deepEqual(series.rows, timestamps.slice(11,23).reverse());
+  assert.equal(series.rows[11], timestamps[11]);
+  assert.equal(JSON.stringify(timestamps), original);
+}
+for (const invalid of ['02T00:00:00', '01T01:00:00', '01T00:00:00.001', '01T00:00:00+24:00']) {
+  assert.equal(rollingYear(dates, '2025-01-'+invalid), null);
+}
 assert.deepEqual(rollingYear(dates, '2025-12-01'), dates.slice(0,12).reverse());
 assert.equal(rollingYear(dates, '2024-12')[0].value, 0);
 assert.equal(rollingYear(dates, '2024-12-15'), null);

@@ -2216,6 +2216,30 @@ def test_transient_type_error_does_not_cache_visible_only_metrics(make_runtime, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("relative_first", [True, False])
+async def test_binding_accepts_equivalent_paths_but_checks_revision(model_file, monkeypatch, relative_first):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    monkeypatch.chdir(model_file.parent)
+    paths = [model_file.name, str(model_file)]
+    if not relative_first:
+        paths.reverse()
+    first, second = (DosiRuntime(DosiConfig(semantic_model_path=p)) for p in paths)
+    first.artifact_metric_binding("revenue")
+    binding = second.artifact_metric_binding("revenue")
+    expected = (binding["model_path"], binding["model_revision"])
+    result = await second.compile_for_sql_execution(metrics=["revenue"], dry_run=True, expected_model=expected)
+    assert result.metadata["sql"]
+    assert len(FakeEngine.instances) == 1
+
+    model_file.write_bytes(model_file.read_bytes() + b"# revision changed\n")
+    with pytest.raises(SemanticCoreException, match="changed after binding"):
+        await second.query_metrics(["revenue"], dry_run=True, expected_model=expected)
+    assert not FakeEngine.instances[-1].compile_calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("native", [True, False])
 async def test_binding_revision_is_pinned_until_compile(make_runtime, model_file, monkeypatch, native):
     import hashlib
