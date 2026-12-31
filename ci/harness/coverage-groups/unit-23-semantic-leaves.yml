@@ -207,6 +207,7 @@ execution:
         - tests/unit_tests/tools/func_tool/test_visual_artifact_helpers.py
         - tests/unit_tests/tools/func_tool/test_visual_artifact_target.py
         - tests/unit_tests/tools/registry/
+        - tests/unit_tests/tools/semantic_tools/test_dosi_ontology.py
         - tests/unit_tests/utils/test_artifact_insight.py
         - tests/unit_tests/utils/test_artifact_metadata.py
         - tests/unit_tests/utils/test_metric_artifact_models.py
