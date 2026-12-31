@@ -608,9 +608,7 @@ def test_model_deletion_cannot_ignore_io_failures(deletion_inventory, monkeypatc
     config, target, mapping = deletion_inventory
     mapping.write_text("ontology: []")
     owner, operation, denied = (
-        (type(mapping), "open", mapping)
-        if failure == "file"
-        else (semantic_authoring.os, "scandir", mapping.parent)
+        (type(mapping), "open", mapping) if failure == "file" else (semantic_authoring.os, "scandir", mapping.parent)
     )
     original = getattr(owner, operation)
 
