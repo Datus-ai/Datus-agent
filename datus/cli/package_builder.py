@@ -133,7 +133,9 @@ _DIST_JS_NAME = "index.umd.js"
 
 # ``${VAR}`` / ``${VAR:-default}`` — the whole-value placeholder shape that
 # ``resolve_env`` (agent_config.py) expands at load time.
-_PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
+_PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}$")
+# Empty credential defaults are safe and preserve optional/anonymous access.
+_SAFE_SECRET_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
 # Non-anchored variant for harvesting placeholders embedded inside larger
 # strings (URIs, header values, …).
 _PLACEHOLDER_ANY_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
@@ -175,8 +177,12 @@ _SECRET_CONTENT_PATTERNS: Tuple[Tuple[str, "re.Pattern[bytes]"], ...] = (
 )
 
 # SQLAlchemy-style ``scheme://user:password@host/...`` — rewrite only the
-# password component.
-_URI_CREDENTIAL_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9+]+://[^:/@]+:)(?P<pwd>[^@]+)(?P<suffix>@.*)$")
+# password component. Placeholder tokens may contain @ in their defaults.
+_URI_CREDENTIAL_RE = re.compile(
+    r"^(?P<prefix>[A-Za-z0-9+]+://[^:/@]+:)"
+    r"(?P<pwd>(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}|(?!\$\{)[^@])+)"
+    r"(?P<suffix>@.*)$"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -1060,6 +1066,9 @@ def _is_secret_key(key: str) -> bool:
     # Split camelCase before lowering so ``appSecret`` matches ``app_secret``.
     decamel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key))
     normalized = "_".join(part for part in re.split(r"[^a-z0-9]+", decamel.lower()) if part)
+    # Supported budget thresholds and credential-cache policy are not credentials.
+    if normalized in {"token_threshold", "mid_turn_token_threshold", "secret_cache_ttl_seconds"}:
+        return False
     if normalized in _SECRET_KEY_NAMES:
         return True
     padded = f"_{normalized}_"
@@ -1078,7 +1087,21 @@ class _PlaceholderAllocator:
         self.bindings: List[EnvVarBinding] = []
         self._by_value: Dict[str, str] = {}
         self._used: Dict[str, str] = {}
+        self._reserved: Set[str] = set()
+        self._default_fingerprints: Dict[str, Optional[str]] = {}
+        self._credential_offsets: Dict[Tuple[int, str], int] = {}
         self._seen: Set[Tuple[str, str]] = set()
+
+    def reserve(self, tree: Any) -> None:
+        """Reserve original references before any literal receives a name."""
+        if isinstance(tree, dict):
+            for value in tree.values():
+                self.reserve(value)
+        elif isinstance(tree, list):
+            for value in tree:
+                self.reserve(value)
+        elif isinstance(tree, str):
+            self._reserved.update(_PLACEHOLDER_ANY_RE.findall(tree))
 
     def _record(self, var: str, config_path: str, preexisting: bool) -> None:
         key = (var, config_path)
@@ -1086,12 +1109,26 @@ class _PlaceholderAllocator:
             self._seen.add(key)
             self.bindings.append(EnvVarBinding(var=var, config_path=config_path, preexisting=preexisting))
 
-    def keep_preexisting(self, value: str, config_path: str) -> None:
-        match = _PLACEHOLDER_RE.match(value)
-        if match and match.group(1) not in self._used:
-            # Placeholders we allocated ourselves this run re-surface when a
-            # later (recursive) pass revisits the same field — skip those.
-            self._record(match.group(1), config_path, preexisting=True)
+    def reserve_default(self, var: str, default: Optional[str]) -> None:
+        self._reserved.add(var)
+        # Ordinary defaults can share a variable with each other, but binding a
+        # credential to it would also inject that credential into the setting.
+        fingerprint = None if default is None else hashlib.sha256(default.encode("utf-8")).hexdigest()
+        if self._default_fingerprints.setdefault(var, fingerprint) != fingerprint:
+            raise PackageError(
+                "Conflicting credential defaults share an environment variable; use distinct environment variable names."
+            )
+
+    def keep_preexisting(self, match: re.Match[str], config_path: str, site: Tuple[int, str], offset: int = 0) -> None:
+        var, default = match.groups()
+        if var in self._used:
+            return
+        # A recursive pass sees a stripped default as a bare reference. Compare each field
+        # once by mapping and key, since dotted keys can share a display path with nested keys.
+        if site not in self._credential_offsets:
+            self.reserve_default(var, default or "")
+            self._credential_offsets[site] = offset
+        self._record(var, config_path, preexisting=True)
 
     def allocate(self, value: str, preferred_var: str, config_path: str) -> str:
         existing = self._by_value.get(value)
@@ -1100,7 +1137,7 @@ class _PlaceholderAllocator:
             return f"${{{existing}}}"
         var = preferred_var
         suffix = 2
-        while var in self._used and self._used[var] != value:
+        while var in self._reserved or (var in self._used and self._used[var] != value):
             var = f"{preferred_var}_{suffix}"
             suffix += 1
         self._used[var] = value
@@ -1108,7 +1145,7 @@ class _PlaceholderAllocator:
         self._record(var, config_path, preexisting=False)
         return f"${{{var}}}"
 
-    def harvest(self, tree: Any, config_path: str) -> None:
+    def harvest(self, tree: Any, config_path: str, credential_offset: Optional[int] = None) -> None:
         """Record every ``${VAR}`` occurrence (whole-value or embedded) as a
         preexisting binding — non-secret fields (host/port/base URLs, …)
         never pass through the secret rewriters, but the receiver still has
@@ -1116,12 +1153,16 @@ class _PlaceholderAllocator:
         if isinstance(tree, dict):
             for key, value in tree.items():
                 child = f"{config_path}.{key}" if config_path else str(key)
-                self.harvest(value, child)
+                self.harvest(value, child, self._credential_offsets.get((id(tree), key)))
         elif isinstance(tree, list):
             for idx, item in enumerate(tree):
                 self.harvest(item, f"{config_path}[{idx}]")
         elif isinstance(tree, str):
-            for var in _PLACEHOLDER_ANY_RE.findall(tree):
+            for match in _PLACEHOLDER_ANY_RE.finditer(tree):
+                var = match.group(1)
+                # Skip only the credential itself. A URI can also contain a port default.
+                if ":-" in match.group(0) and match.start() != credential_offset:
+                    self.reserve_default(var, None)
                 if var not in self._used:
                     self._record(var, config_path, preexisting=True)
 
@@ -1136,8 +1177,10 @@ def _rewrite_secret_value(
     value = container.get(key)
     if not isinstance(value, str) or not value.strip():
         return
-    if _PLACEHOLDER_RE.match(value):
-        alloc.keep_preexisting(value, config_path)
+    match = _PLACEHOLDER_RE.match(value)
+    if match:
+        alloc.keep_preexisting(match, config_path, (id(container), key))
+        container[key] = value if _SAFE_SECRET_PLACEHOLDER_RE.match(value) else f"${{{match.group(1)}}}"
         return
     container[key] = alloc.allocate(value, preferred_var, config_path)
 
@@ -1155,10 +1198,12 @@ def _rewrite_uri_password(
     match = _URI_CREDENTIAL_RE.match(value)
     if match:
         pwd = match.group("pwd")
-        if _PLACEHOLDER_RE.match(pwd):
-            alloc.keep_preexisting(pwd, config_path)
-            return
-        placeholder = alloc.allocate(pwd, preferred_var, config_path)
+        placeholder_match = _PLACEHOLDER_RE.match(pwd)
+        if placeholder_match:
+            alloc.keep_preexisting(placeholder_match, config_path, (id(container), key), match.start("pwd"))
+            placeholder = pwd if _SAFE_SECRET_PLACEHOLDER_RE.match(pwd) else f"${{{placeholder_match.group(1)}}}"
+        else:
+            placeholder = alloc.allocate(pwd, preferred_var, config_path)
         container[key] = f"{match.group('prefix')}{placeholder}{match.group('suffix')}"
     elif re.search(r"://[^/@]+:[^@]+@", value):
         # A password component IS present but the URI doesn't parse —
@@ -1211,6 +1256,11 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
     overwritten. New config sections carrying credentials must be added
     here; the final content scan is the safety net for omissions.
     """
+    document = data.get("document")
+    if not isinstance(document, dict) or "tavily_api_key" not in document:
+        # AgentConfig reads this variable implicitly only when the YAML key is absent.
+        alloc.reserve_default("TAVILY_API_KEY", "")
+
     providers = data.get("providers")
     if isinstance(providers, dict):
         for name, entry in providers.items():
@@ -1247,6 +1297,10 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                     continue
                 prefix = f"DATUS_DS_{_sanitize_var_component(name)}"
                 path = f"services.datasources.{name}"
+                # Use the same text representation as the datasource URI builder.
+                password = entry.get("password")
+                if type(password) in (int, float):
+                    entry["password"] = str(password)
                 for fld in ("password", "username", "account", "private_key_file_pwd"):
                     _rewrite_secret_value(
                         entry, fld, f"{prefix}_{_sanitize_var_component(fld)}", f"{path}.{fld}", alloc
@@ -1333,9 +1387,11 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                                 alloc,
                             )
 
-    document = data.get("document")
     if isinstance(document, dict):
         _rewrite_secret_value(document, "tavily_api_key", "TAVILY_API_KEY", "document.tavily_api_key", alloc)
+        _rewrite_secret_value(
+            document, "context_dev_api_key", "CONTEXT_DEV_API_KEY", "document.context_dev_api_key", alloc
+        )
         for name, entry in document.items():
             if isinstance(entry, dict):
                 _rewrite_secret_value(
@@ -1439,14 +1495,15 @@ def generate_agent_yml(
         else:
             data.pop("agentic_nodes", None)
 
+    alloc.reserve(data)
     _sanitize_agent_tree(data, alloc, warnings)
     alloc.harvest(data, "")
     text = yaml.safe_dump({"agent": data}, allow_unicode=True, sort_keys=False)
     return text.encode("utf-8"), warnings
 
 
-def generate_mcp_json(source_home: Path, alloc: _PlaceholderAllocator) -> Optional[bytes]:
-    """Sanitized copy of ``{home}/conf/.mcp.json`` (headers → placeholders)."""
+def _load_mcp_json(source_home: Path) -> Optional[Dict[str, Any]]:
+    """Read MCP configuration before allocating names shared with agent.yml."""
     source = source_home / "conf" / ".mcp.json"
     if not source.is_file():
         return None
@@ -1457,6 +1514,14 @@ def generate_mcp_json(source_home: Path, alloc: _PlaceholderAllocator) -> Option
         return None
     if not isinstance(payload, dict):
         return None
+    return payload
+
+
+def generate_mcp_json(payload: Optional[Dict[str, Any]], alloc: _PlaceholderAllocator) -> Optional[bytes]:
+    """Sanitized MCP configuration (headers → placeholders)."""
+    if payload is None:
+        return None
+    alloc.reserve(payload)
     servers = payload.get("mcpServers")
     if isinstance(servers, dict):
         for name, entry in servers.items():
@@ -1851,11 +1916,16 @@ def _scan_generated_config(arcname: str, text: str) -> List[SecretFinding]:
         if isinstance(node, dict):
             for key, value in node.items():
                 child = f"{path}.{key}" if path else str(key)
-                if isinstance(value, (dict, list)):
+                auth_header = path.endswith((".headers", ".default_headers")) and str(key).lower() == "authorization"
+                if isinstance(value, dict) and not auth_header:
                     _walk(value, child)
-                elif isinstance(value, str) and value.strip() and _is_secret_key(str(key)):
-                    if not _PLACEHOLDER_RE.match(value.strip()):
+                elif (auth_header or _is_secret_key(str(key))) and value is not None:
+                    if isinstance(value, str) and not value.strip():
+                        continue
+                    if not isinstance(value, str) or not _SAFE_SECRET_PLACEHOLDER_RE.match(value.strip()):
                         findings.append(SecretFinding(arcname=arcname, locator=child, kind="plaintext_secret_key"))
+                elif isinstance(value, list):
+                    _walk(value, child)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
                 _walk(item, f"{path}[{idx}]")
@@ -1986,11 +2056,14 @@ def _build_package(options: PackageOptions) -> PackageResult:
     _add(dashboard_entries)
 
     alloc = _PlaceholderAllocator()
+    mcp_payload = _load_mcp_json(source_home)
+    alloc.reserve(raw)
+    alloc.reserve(mcp_payload)
     agent_yml, gen_warnings = generate_agent_yml(raw, project_name, kept_subagents, alloc)
     warnings.extend(gen_warnings)
     _add([StagedEntry(arcname="conf/agent.yml", content=agent_yml)])
 
-    mcp_json = generate_mcp_json(source_home, alloc)
+    mcp_json = generate_mcp_json(mcp_payload, alloc)
     if mcp_json is not None:
         _add([StagedEntry(arcname="conf/.mcp.json", content=mcp_json)])
 

@@ -518,6 +518,8 @@ agent:
   #   NOTE: 'paths' is NOT supported for website type. Use include_patterns instead.
   document:
     tavily_api_key: ${TAVILY_API_KEY}
+    # Optional local web-search backend when no Tavily key is configured.
+    # context_dev_api_key: ${CONTEXT_DEV_API_KEY}
     starrocks:
       type: github
       source: StarRocks/starrocks

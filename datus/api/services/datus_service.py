@@ -139,6 +139,11 @@ class DatusService:
             payload = {
                 "config": dataclasses.asdict(agent_config),
                 "plugins": _plugin_state(agent_config),
+                # Search keys are resolved runtime attributes outside dataclass serialization.
+                "web_search": {
+                    "context_dev_api_key": getattr(agent_config, "context_dev_api_key", None),
+                    "tavily_api_key": getattr(agent_config, "tavily_api_key", None),
+                },
                 "execution": {
                     "artifact_output_root": getattr(agent_config, "artifact_output_root", None),
                     "session_dir_scoped": getattr(agent_config, "session_dir_scoped", False),

@@ -149,7 +149,7 @@ agent:
         password: ${STARROCKS_PASSWORD}
 ```
 
-- 源配置中本来就写成 `${VAR}` 或 `${VAR:-default}` 的字段，会保留原变量名和默认值。
+- 整个凭据值（或 URI 密码部分）为占位符时，变量名会保留，但非空默认值会被移除。接收方必须为这些凭据变量绑定值。空默认值（`${VAR:-}`）和非凭据配置的默认值会保留。
 - 识别是**基于 schema** 的 —— 由字段的角色决定，而不是看值，因为明文密钥和普通字符串在值这一层无法区分。
 - 数据库 URI 只替换密码部分，主机、端口、库名原样保留：`postgresql://svc:${DATUS_DS_PG_URI_PASSWORD}@db.example.com/warehouse`。
 - 插件配置按各插件的 config schema 脱敏。schema 加载失败的插件会退化为替换**所有**字符串字段并给出警告 —— 默认偏安全。
@@ -171,6 +171,8 @@ export DEEPSEEK_API_KEY=... STARROCKS_PASSWORD=...   # 见 README.md
 bash scripts/init.sh
 datus-api        # 或 `datus` 进入交互式控制台
 ```
+
+`init.sh` 发现列表中的环境变量未设置时只会警告，依赖该变量的步骤仍可能失败。使用前请为生成的 `README.md` 中列出的凭据变量绑定值。导出或初始化成功并不保证数据源凭据有效或连接可用。
 
 `init.sh` 依次执行：安装依赖 → 安装插件 → 重建知识库。可以反复运行：pip 是幂等的，插件安装带 `--force`，知识库步骤为覆盖写。每一步也可单独执行 —— 修改过 subject YAML 之后单跑 `scripts/rebuild_kb.sh` 即可。
 
