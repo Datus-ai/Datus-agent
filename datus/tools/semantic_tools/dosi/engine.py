@@ -17,7 +17,8 @@ import warnings
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Optional
 
 import yaml
 
@@ -30,6 +31,7 @@ from datus.tools.db_impersonation import (
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 from datus.tools.semantic_tools.dosi.model import (
+    document_model_names,
     legacy_window_error,
     legacy_window_findings,
     load_document,
@@ -553,6 +555,48 @@ class _ImpersonationEngine:
         return query
 
 
+def all_metrics(engine: Any) -> list[dict[str, Any]]:
+    """Internal routing and projection need even non-discoverable metrics."""
+    try:
+        return engine.metrics(include_hidden=True)
+    except TypeError:  # Older bindings accept no keyword arguments.
+        return engine.metrics()
+
+
+@dataclass(frozen=True)
+class MetricInfo:
+    datasets: tuple[str, ...]
+    window: bool
+    dependencies: tuple[str, ...]
+
+
+class _EngineRevision:
+    """Pin model names and lazy routing metadata to the exact native engine."""
+
+    def __init__(self, engine: Any, document: dict[str, Any]):
+        self.engine = engine
+        self.model_names = tuple(document_model_names(document))
+        self._metrics: Mapping[str, MetricInfo] | None = None
+        self._lock = threading.Lock()
+
+    def metrics(self) -> Mapping[str, MetricInfo]:
+        # A failed read can be retried. Never cache policies, query results or
+        # the request-specific impersonation wrapper on a shared handle.
+        with self._lock:
+            if self._metrics is None:
+                index = {}
+                for row in all_metrics(self.engine):
+                    name = str(row.get("name") or "").strip()
+                    if name:
+                        dependencies = [row["derive_base"]] if row.get("derive_base") else []
+                        dependencies.extend(member["metric"] for member in row.get("derive_members") or [])
+                        index[name] = MetricInfo(
+                            tuple(row.get("datasets") or ()), bool(row.get("window_family")), tuple(dependencies)
+                        )
+                self._metrics = MappingProxyType(index)
+            return self._metrics
+
+
 class EngineHandle:
     """One engine per model file, rebuilt when its file inputs change.
 
@@ -566,7 +610,7 @@ class EngineHandle:
     def __init__(self, config: DosiConfig):
         self._config = config
         self._lock = threading.Lock()
-        self._engine: Optional[Any] = None
+        self._revision: _EngineRevision | None = None
         self._model_signature: Optional[tuple] = None
         self._load_error: Optional[SemanticCoreException] = None
 
@@ -656,6 +700,13 @@ class EngineHandle:
         return resolve_model_file(self._config)
 
     def get(self) -> Any:
+        return self._current()[0]
+
+    def get_with_catalog(self) -> tuple[Any, tuple[str, ...], Mapping[str, MetricInfo]]:
+        engine, revision = self._current()
+        return engine, revision.model_names, revision.metrics()
+
+    def _current(self) -> tuple[Any, _EngineRevision]:
         from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock, semantic_model_load_lock
 
         config = self._config
@@ -669,12 +720,11 @@ class EngineHandle:
         with semantic_bundle_read_lock(source, directory):
             model_file = resolve_model_file(config)
             with semantic_model_load_lock(model_file):
-                engine = self._get_locked(model_file)
-        if required:
-            return _ImpersonationEngine(engine, config)
-        return engine
+                revision = self._get_locked(model_file)
+        engine = _ImpersonationEngine(revision.engine, config) if required else revision.engine
+        return engine, revision
 
-    def _get_locked(self, model_file: str) -> Any:
+    def _get_locked(self, model_file: str) -> _EngineRevision:
         config = self._config
 
         def signature():
@@ -698,11 +748,11 @@ class EngineHandle:
                 if before == self._model_signature:
                     if self._load_error is not None:
                         raise self._load_error
-                    if self._engine is not None:
-                        return self._engine
-                engine, error = None, None
+                    if self._revision is not None:
+                        return self._revision
+                revision, error = None, None
                 try:
-                    engine = self._build(config, model_file)
+                    revision = self._build(config, model_file)
                 except SemanticCoreException as exc:
                     error = exc
                 if before != signature():
@@ -712,15 +762,15 @@ class EngineHandle:
                     cause = error.__cause__
                     if isinstance(cause, OSError) or getattr(cause, "code", None) in {"io", "internal"}:
                         raise error
-                self._engine, self._load_error, self._model_signature = engine, error, before
+                self._revision, self._load_error, self._model_signature = revision, error, before
                 if error is not None:
                     raise error
-                return engine
-            self._engine = None
+                return revision
+            self._revision = None
             self._model_signature = None
             raise SemanticCoreException(f"model inputs changed repeatedly while loading {model_file!r}; retry")
 
-    def _build(self, config: DosiConfig, model_file: str) -> Any:
+    def _build(self, config: DosiConfig, model_file: str) -> _EngineRevision:
         binding = load_binding()
         try:
             ontology_kwargs: dict[str, Any] = {}
@@ -767,7 +817,7 @@ class EngineHandle:
             findings = legacy_window_findings(document)
             if findings:
                 raise SemanticCoreException(legacy_window_error(findings))
-            return engine
+            return _EngineRevision(engine, document)
         except TypeError as exc:
             if config.mapping_path and "mapping_path" in str(exc):
                 raise SemanticCoreException(

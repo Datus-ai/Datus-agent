@@ -21,7 +21,7 @@ import hashlib
 import threading
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 import sqlglot
 import yaml
@@ -37,7 +37,9 @@ from datus.tools.semantic_tools.dosi.engine import (
     CatalogSignature,
     EngineHandle,
     EngineRegistry,
+    MetricInfo,
     PathAllowed,
+    all_metrics,
     binding_supports_ontology,
     call_dosi,
     datus_extension_version,
@@ -78,14 +80,6 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 
-def _all_metrics(engine: Any) -> List[Dict[str, Any]]:
-    """Internal routing and projection need even non-discoverable metrics."""
-    try:
-        return engine.metrics(include_hidden=True)
-    except TypeError:  # Older bindings accept no keyword arguments.
-        return engine.metrics()
-
-
 def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, Any]]:
     """Read bounded history evidence from the executing engine, even if its handle has since reloaded."""
     definitions = {}
@@ -105,7 +99,7 @@ def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, 
     return definitions
 
 
-def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
+def _uses_window(metrics: list[str], catalog: Mapping[str, MetricInfo]) -> bool:
     """A derived metric can read a window without declaring a window of its own."""
     pending = list(metrics)
     seen = set()
@@ -115,11 +109,9 @@ def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool
             continue
         seen.add(name)
         row = catalog[name]
-        if row.get("window_family"):
+        if row.window:
             return True
-        if row.get("derive_base"):
-            pending.append(row["derive_base"])
-        pending.extend(member["metric"] for member in row.get("derive_members") or [])
+        pending.extend(row.dependencies)
     return False
 
 
@@ -297,7 +289,7 @@ class DosiRuntime:
     def _metric_snapshot(self, model_path: str, handle: EngineHandle, include_hidden: bool):
         with semantic_bundle_read_lock(model_path, self.config.ontology_dir):
             engine = handle.get()
-            rows = _all_metrics(engine) if include_hidden else engine.metrics()
+            rows = all_metrics(engine) if include_hidden else engine.metrics()
             return rows, engine.datasets(), engine.dimensions(), self._metric_payloads(model_path)
 
     async def list_metrics(
@@ -463,7 +455,7 @@ class DosiRuntime:
                 requested_dimensions=[],
             )
             raise  # unreachable; raise_mapped always raises
-        metric_rows = await asyncio.to_thread(_all_metrics, engine)
+        metric_rows = await asyncio.to_thread(all_metrics, engine)
         dataset_rows = await asyncio.to_thread(engine.datasets)
         metric_row = next(row for row in metric_rows if row.get("name") == metric_name)
         required_dimensions = list(metric_row.get("required_dimensions") or [])
@@ -617,11 +609,12 @@ class DosiRuntime:
                 )
             )
         handle = dict(handles)[path]
-        metric = next((row for row in _all_metrics(handle.get()) if row.get("name") == metric_name), None)
+        _, _, catalog = handle.get_with_catalog()
+        metric = catalog.get(metric_name)
         if metric is None:
             raise SemanticCoreException("Metric is absent from the compiled model")
         return {
-            "datasets": list(metric.get("datasets") or []),
+            "datasets": list(metric.datasets),
             "model_path": path,
             "model_revision": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
             "datasource": self.datasource or handle.profile_name or "default",
@@ -657,11 +650,14 @@ class DosiRuntime:
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
         binding = await asyncio.to_thread(load_binding)
         handle = await asyncio.to_thread(self._handle_for_metrics, metrics)
-        engine = await asyncio.to_thread(handle.get)
+        if where or context_filter:
+            engine, _, catalog = await asyncio.to_thread(handle.get_with_catalog)
+        else:
+            engine = await asyncio.to_thread(handle.get)
+            catalog = {}
         dimensions = list(dimensions or [])
         # Fetch native metadata off the event loop.
         dimension_rows = await asyncio.to_thread(engine.dimensions)
-        metric_rows = await asyncio.to_thread(_all_metrics, engine)
         dataset_names: List[str] = []
         if handle.has_ontology:
             dataset_names = await asyncio.to_thread(lambda: [str(row.get("name")) for row in engine.datasets()])
@@ -671,7 +667,7 @@ class DosiRuntime:
         query = await asyncio.to_thread(
             self._build_query,
             dimension_rows,
-            metric_rows,
+            catalog,
             metrics=metrics,
             dimensions=dimensions,
             time_start=time_start,
@@ -1135,7 +1131,7 @@ class DosiRuntime:
             # loading its engine lowers the ontology and compiles every metric.
             try:
                 engine = handle.get()
-                loaded_metrics = {str(row.get("name") or "") for row in _all_metrics(engine)}
+                loaded_metrics = {str(row.get("name") or "") for row in all_metrics(engine)}
             except Exception as exc:  # noqa: BLE001 - reported as the validation issue
                 return {
                     "valid": False,
@@ -1458,14 +1454,10 @@ class DosiRuntime:
             available_handles = []
             for model_path, handle in handles:
                 try:
-                    engine = handle.get()
+                    _, model_names, catalog = handle.get_with_catalog()
                 except SemanticCoreException as exc:
                     logger.warning("Model %s is unavailable: %s", model_path, exc)
                     continue
-                try:
-                    model_names = self._document_model_names(model_path)
-                except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
-                    raise SemanticCoreException(f"cannot read semantic model {model_path!r}: {exc}") from exc
                 for model_name in model_names:
                     owner = model_to_path.get(model_name)
                     if owner and owner != model_path:
@@ -1474,10 +1466,7 @@ class DosiRuntime:
                         )
                     model_to_path[model_name] = model_path
                 available_handles.append((model_path, handle))
-                for row in _all_metrics(engine):
-                    metric_name = str(row.get("name") or "").strip()
-                    if not metric_name:
-                        continue
+                for metric_name in catalog:
                     owner = metric_to_path.get(metric_name)
                     if owner and owner != model_path:
                         raise AmbiguousSemanticCatalogError(
@@ -1798,7 +1787,7 @@ class DosiRuntime:
     def _build_query(
         self,
         dimension_rows: List[Dict[str, Any]],
-        metric_rows: List[Dict[str, Any]],
+        catalog: Mapping[str, MetricInfo],
         *,
         metrics: List[str],
         dimensions: List[str],
@@ -1855,7 +1844,6 @@ class DosiRuntime:
         if params:
             query["params"] = dict(params)
         if where or context_filter:
-            catalog = {row["name"]: row for row in metric_rows}
             query.update(
                 native_filters(
                     where,
