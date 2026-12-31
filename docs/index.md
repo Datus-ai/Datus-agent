@@ -4,8 +4,10 @@
 
 Datus handles SQL authoring and validation, semantic model and metric construction, and the generation of pipelines, reports, and dashboards. Every run and every correction settles into context, which steadily raises the accuracy of its output. The whole stack stays open and flexible: databases, BI, schedulers, LLMs, and your team's own tools all connect through standard interfaces.
 
-!!! info "Powered by Dosi"
-    [Dosi](https://dosi.datus.ai/) is the semantic layer of Datus: the open semantic engine, built on [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/), that compiles and executes every metric query. Datus authors the semantic model; Dosi turns it into SQL for 13+ dialects. See [What is OSI and why Dosi](https://dosi.datus.ai/concepts/what-is-osi/), the [first metric query tutorial](https://dosi.datus.ai/tutorials/first-metric-query/), and the [Dosi semantic engine](semantic/dosi_engine.md) in Datus.
+!!! info "Powered by DOSI"
+    Datus Agent authors reusable semantic models using the [Apache Ossie](https://dosi.datus.ai/concepts/what-is-osi/) specification, formerly Open Semantic Interchange (OSI). [DOSI](https://dosi.datus.ai/) is the independently deployable semantic layer engine developed by Datus. It validates models and uses their metric definitions to generate SQL that runs on the connected data source.
+
+    The DOSI engine is licensed under [Elastic License 2.0](https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE). Start with [your first metric query](https://dosi.datus.ai/tutorials/first-metric-query/). Ontology support is experimental. See the [ontology reference](https://dosi.datus.ai/reference/ontology/) for limitations and the [OntologyAnalyst guide](subagent/ontology_analyst.md) for usage in Datus Agent.
 
 ## Architecture
 
@@ -15,7 +17,7 @@ The diagram reads top to bottom: who uses Datus, what the agent is made of, and 
 
 - **Three entry points, by role**: data engineers work in [Datus-CLI](cli/introduction.md) to explore data and build assets; analysts ask through [Datus-Chat](web_chatbot/introduction.md) on the web, in Slack/Feishu, or in VS Code, and their feedback flows back into the agent; other agents and applications consume [Datus-API](API/introduction.md) over REST and MCP.
 - **The agent core**: [subagents](subagent/introduction.md) package curated context, tools, and rules for one business domain, and [skills](skills/introduction.md) add packaged tools. Underneath sits the [context engine](knowledge_base/introduction.md): metadata, metrics, reference SQL, knowledge, and local files, retrieved through business-domain trees plus vector search, with [storage](configuration/storage.md) on embedded LanceDB and SQLite and PostgreSQL for teams that share context.
-- **Connected systems**: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and [plugins](plugin/introduction.md). The [Dosi semantic layer](https://dosi.datus.ai/) is built into the agent and sits between the agent core and your warehouse: every metric query goes through it.
+- **Connected systems**: Adapters and [plugins](plugin/introduction.md) connect the agent to warehouses, BI tools, schedulers, LLMs, and MCP services. When the agent queries a modeled metric, [DOSI](https://dosi.datus.ai/) plans the query and the warehouse executes the generated SQL.
 
 ## Features
 
@@ -23,9 +25,9 @@ Accuracy comes from two places: the semantic layer turns business definitions in
 
 ### Automated semantic modeling
 
-The agent reads your database schema and SQL history, generates [OSI](https://dosi.datus.ai/) semantic models and metric definitions, validates them, and registers them in the semantic layer, with no hand-written YAML.
+The agent reads schemas and historical SQL to identify datasets, relationships, and metric definitions. It drafts and maintains an Apache Ossie semantic model. Once DOSI validates the model, the agent registers its definitions for reuse in metric queries.
 
-Execution belongs to the [Dosi](https://dosi.datus.ai/) engine: one semantic model compiles into SQL for 13+ database dialects. Dosi is an independent program you can also run as a [CLI](https://dosi.datus.ai/cli/), [REST server](https://dosi.datus.ai/rest-api/), or [MCP server](https://dosi.datus.ai/mcp/); see the [Dosi semantic engine](semantic/dosi_engine.md) and the [Dosi docs](https://dosi.datus.ai/).
+You can query the same model outside the agent through the DOSI [CLI](https://dosi.datus.ai/cli/), [REST API](https://dosi.datus.ai/rest-api/), or [MCP server](https://dosi.datus.ai/mcp/). See [how Datus Agent uses DOSI](semantic/dosi_engine.md) for integration details.
 
 ![Semantic modeling: from schema and SQL history to a validated semantic model](assets/semantic_modeling_session.svg)
 
@@ -125,9 +127,9 @@ All six entry points share one agent backend and one body of context: assets bui
 
     ---
 
-    How semantic models and metrics are generated, stored, and executed by the Dosi engine.
+    See how the agent stores models and metric definitions and how DOSI uses them to run queries.
 
-    [:octicons-arrow-right-24: Dosi semantic engine](semantic/dosi_engine.md) · [:octicons-arrow-right-24: dosi.datus.ai](https://dosi.datus.ai/)
+    [:octicons-arrow-right-24: DOSI semantic engine](semantic/dosi_engine.md) · [:octicons-arrow-right-24: dosi.datus.ai](https://dosi.datus.ai/)
 
 -   :material-robot-outline: **Subagents**
 

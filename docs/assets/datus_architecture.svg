@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-label="Datus architecture: three role-based entry points on top (Datus-CLI for data engineers, Datus-Chat for analysts, Datus-API for other agents), the agent core with subagents, skills, and the context engine in the middle, and connected systems at the bottom: LLMs, data warehouses, the Dosi semantic layer, job schedulers, BI tools, and MCPs.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 640" role="img" aria-label="Datus architecture: three role-based entry points on top (Datus-CLI for data engineers, Datus-Chat for analysts, Datus-API for other agents), the agent core with subagents, skills, and the context engine in the middle, and connected systems at the bottom: LLMs, data warehouses, the DOSI semantic layer, job schedulers, BI tools, and MCPs.">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .band { fill: #f6f8fa; stroke: #d0d7de; }
@@ -96,7 +96,7 @@
 
   <rect x="362" y="506" width="130" height="72" rx="10" class="chip-accent"/>
   <text x="427" y="536" text-anchor="middle" class="title">Semantic layer</text>
-  <text x="427" y="556" text-anchor="middle" class="sub">Dosi engine</text>
+  <text x="427" y="556" text-anchor="middle" class="sub">DOSI engine</text>
 
   <rect x="508" y="506" width="130" height="72" rx="10" class="chip"/>
   <text x="573" y="536" text-anchor="middle" class="title">Job scheduler</text>
