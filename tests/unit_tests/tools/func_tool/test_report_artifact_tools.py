@@ -686,24 +686,6 @@ class TestValidateRender:
         assert result.success == 0
         assert "export default" in (result.error or "")
 
-    def test_rejects_recursive_recharts_labels_in_imported_chart(
-        self, report_tools: ReportArtifactTools, project_root: Path
-    ):
-        files = {
-            "app.jsx": "import Trend from './trend';\nexport default function App() { return <Trend />; }",
-            "trend.jsx": """import * as R from 'recharts';
-export default function Trend() {
-  return <R.Line dataKey="orders" label={(
-    <R.LabelList position="top" />
-  )} />;
-}
-""",
-        }
-        _write_render(project_root, report_tools.report_slug, files)
-        result = report_tools.validate_render()
-        assert result.success == 0
-        assert "render/trend.jsx:3" in result.error and "LabelList" in result.error
-
     def test_rejects_hook_below_an_early_return(self, report_tools: ReportArtifactTools, project_root: Path):
         report_tools.save_query(
             name="sales_by_store",

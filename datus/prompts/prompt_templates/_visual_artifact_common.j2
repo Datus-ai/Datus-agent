@@ -60,19 +60,22 @@ Relative paths must stay under `render/` — `../../../escape` is rejected.
 
 ### Recharts 3.11 rendering rules
 
-- **Prevent recursive labels.** A series renders its `label` once per mark. Passing `label={<LabelList ... />}` or `label={<Label ... />}` can recursively render the same element and freeze the page. Put one `LabelList` inside the series. For a positive stack with a nonzero top segment, compute `total` per row and attach the list only to the top series. Keep the formatter and style when repairing an existing chart.
-- The same rule applies to `Treemap` and `Sankey` in Recharts 3.11. When supplying a custom `LabelList` child on `Treemap`, set `label={false}` to suppress duplicate default labels.
-- Use a custom SVG renderer for per-mark `content`. Never pass another `Label` or `LabelList` element as the `content` of either component. Fix any recursive labels reported by `validate_render` before delivery.
+- **Put `LabelList` inside the series.** Never pass a `LabelList` or `Label` element to a series' `label` prop or to another label's `content` prop. This can cause recursive rendering and freeze the page. Use a custom SVG renderer for custom `content`.
 
 ```jsx
-import React from 'react';
-import { Bar, LabelList } from 'recharts';
+// Bad — the series can render the label list recursively.
+<Bar dataKey="online" stackId="sales" label={<LabelList dataKey="total" position="top" />} />
+```
 
+```jsx
+// Good — render one total per stack on the top series.
 <Bar dataKey="online" stackId="sales">
   <LabelList dataKey="total" position="top" />
 </Bar>
 ```
 
+- Import `Bar` and `LabelList` from `recharts`. Compute `total` per row. When repairing a chart, preserve the label's formatter and style.
+- The child pattern also applies to `Sankey` and `Treemap`. On `Treemap`, set `label={false}` when adding a `LabelList` child to suppress duplicate default labels.
 - Recharts can skip zero-height bars. Bind label values by `dataKey` instead of indexing the original rows. If a stack's top segment can be zero, use a `ComposedChart` with one `LabelList` on a separate `Line` for the totals (`dataKey="total" stroke="none" dot={false} activeDot={false} legendType="none" tooltipType="none"`). This keeps totals visible without adding them to the stack.
 - Give `ResponsiveContainer` a measurable parent and a positive height, e.g. `width="100%" height={300}`. Use percentage height only inside a sized parent. Allow flex/grid items to shrink with `minWidth: 0`.
 - Match each series' `xAxisId` / `yAxisId` to its axes. Give `CartesianGrid` the IDs of the axes it should follow, including any non-default IDs.

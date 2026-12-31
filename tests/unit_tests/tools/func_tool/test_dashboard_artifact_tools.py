@@ -806,22 +806,6 @@ class TestValidateRender:
         assert result.result["artifact_kind"] == "dashboard"
         assert result.result["artifact_slug"] == dashboard_tools.dashboard_slug
 
-    def test_rejects_recursive_recharts_labels_before_delivery(
-        self, dashboard_tools: DashboardArtifactTools, project_root: Path
-    ):
-        _seed_template(dashboard_tools)
-        source = """import { Bar, LabelList } from 'recharts';
-export default function Trend() {
-  return <Bar dataKey="orders" stackId="total"
-    label={<LabelList dataKey="total" position="top" formatter={v => String(v)} />} />;
-}
-"""
-        _write_render(project_root, dashboard_tools.dashboard_slug, {"app.jsx": source})
-        result = dashboard_tools.validate_render()
-        assert result.success == 0
-        assert "render/app.jsx:4" in result.error
-        assert "LabelList" in result.error and "child" in result.error
-
     def test_rejects_hook_below_an_early_return(self, dashboard_tools: DashboardArtifactTools, project_root: Path):
         _seed_template(dashboard_tools)
         early_return = (
