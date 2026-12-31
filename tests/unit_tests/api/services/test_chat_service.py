@@ -1294,7 +1294,9 @@ def test_interrupted_review_history_preserves_user_text_and_frozen_tool_card(cha
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "summary_error", "setup_error", "cancel_summary", "cancel_cleanup"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "summary_error", "setup_error", "cancel_summary", "cancel_rewrite", "cancel_cleanup"]
+)
 async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_create, monkeypatch, outcome):
     import gc
 
@@ -1346,10 +1348,29 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
     service = ChatService(config, task_manager=ChatTaskManager())
     manager = SessionManager(session_dir=service._session_dir)
     mock_llm_create._session_manager = manager
-    await manager.create_session("compact-leases").add_items([{"role": "user", "content": "hello"}])
-    runner = asyncio.create_task(service.compact_session(CompactSessionInput(session_id="compact-leases")))
+    sid = "compact-leases"
+    session = manager.create_session(sid)
+    await session.add_items([{"role": "user", "content": "hello"}])
+    replay = ChatTask(session_id=sid, asyncio_task=None, user_id=None)
+    service._task_manager._completed_tasks[sid] = replay
+
+    if outcome == "cancel_rewrite":
+        replace_items = type(session).replace_items
+
+        async def cancel_after_commit(*args, **kwargs):
+            await replace_items(*args, **kwargs)
+            # Cancel the caller while the shielded rewrite finishes its bookkeeping.
+            runner.cancel()
+
+        monkeypatch.setattr(type(session), "replace_items", cancel_after_commit)
+
+    runner = asyncio.create_task(service.compact_session(CompactSessionInput(session_id=sid)))
     try:
-        if outcome.startswith("cancel_"):
+        if outcome == "cancel_rewrite":
+            with pytest.raises(asyncio.CancelledError):
+                await runner
+            assert "Summary of prior context" in str(await session.get_items())
+        elif outcome.startswith("cancel_"):
             barrier = summary_started if outcome == "cancel_summary" else cleanup_started
             waiter = asyncio.create_task(barrier.wait())
             try:
@@ -1376,6 +1397,8 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
                 assert result.data.success is (outcome == "success")
                 assert result.data.error == ("Compact failed" if outcome == "summary_error" else None)
         assert nodes
+        rewritten = outcome in {"success", "cancel_rewrite", "cancel_cleanup"}
+        assert service._task_manager.get_task(sid) is (None if rewritten else replay)
         assert not service._task_manager.has_active_tasks()
         assert sum(pool._leases.values()) == 0
         with pool.acquire_conn(config.current_datasource) as connector:

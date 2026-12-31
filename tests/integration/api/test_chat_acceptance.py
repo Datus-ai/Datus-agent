@@ -49,9 +49,8 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
 
     title_offset = len(title_server.requests)
     title_server.enqueue(answer("Total order amount"))
-    model_server.enqueue(
-        tool_call("execute_sql", {"sql": "SELECT SUM(amount) total FROM orders"}), answer("Total: 350.")
-    )
+    model_server.enqueue(tool_call("execute_sql", {"sql": "SELECT SUM(amount) total FROM orders"}), prompt_tokens=100)
+    model_server.enqueue(answer("Total: 350."), prompt_tokens=180)
     response = await chat_client.post(
         "/api/v1/chat/stream", json={"message": "What is the total order amount?", "interactive": False}
     )
@@ -62,11 +61,12 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     assert find_event(events, "end")["data"]["session_id"] == sid
     assert "350" in json.dumps(model_server.requests[-1]["messages"])
 
-    model_server.enqueue(answer("The previous total is 350 USD."))
+    model_server.enqueue(answer("The previous total is 350 USD."), prompt_tokens=270)
     followup = await chat_client.post(
         "/api/v1/chat/stream", json={"message": "What was the previous total?", "session_id": sid, "interactive": False}
     )
-    assert find_event(parse_sse_body(followup.text), "end")["data"]["session_id"] == sid, followup.text
+    latest = find_event(parse_sse_body(followup.text), "end")["data"]
+    assert latest["session_id"] == sid, followup.text
     assert "What is the total order amount?" in json.dumps(model_server.requests[-1]["messages"])
     await drain_background_tasks()
     history = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
@@ -81,9 +81,8 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     page = (await chat_client.get("/api/v1/chat/history/page", params={"session_id": sid, "limit": 1})).json()
     assert page["success"] is True
     assert page["data"]["display_name"] == "Total order amount"
-    latest = find_event(parse_sse_body(followup.text), "end")["data"]
-    assert page["data"]["last_call_input_tokens"] == latest["session_total_tokens"] > 0
-    assert page["data"]["context_length"] == latest["context_length"]
+    assert page["data"]["last_call_input_tokens"] == latest["session_total_tokens"] == 270
+    assert page["data"]["context_length"] == latest["context_length"] == 262144
     assert page["data"]["has_more"] is True
     assert [turn["text"] for turn in page["data"]["turns"]] == ["What was the previous total?"]
     assert "350 USD" in json.dumps(page["data"]["messages"])

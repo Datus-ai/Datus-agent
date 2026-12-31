@@ -596,7 +596,9 @@ class ChatService:
                     await drain_cleanup(node.aclose(), logger=logger, message="Failed to close compaction node")
             finally:
                 if registry is not None:
-                    registry.end_compaction(session_id, rewritten=rewritten)
+                    # A shielded rewrite can commit before compact() propagates cancellation.
+                    committed = rewritten or getattr(node, "_session_rewritten_this_turn", False)
+                    registry.end_compaction(session_id, rewritten=committed)
 
     def get_history(
         self,
