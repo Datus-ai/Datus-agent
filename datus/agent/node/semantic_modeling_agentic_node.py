@@ -19,6 +19,7 @@ from datus.agent.node.retry_policy import NoRetryPolicy
 from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.agent.semantic_authoring_session import SEMANTIC_DELIVERY_TOOL, SemanticBlockerCode
+from datus.agent.semantic_checkpoint import SemanticCheckpoints
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
@@ -26,6 +27,7 @@ from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED_OUTCOME
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.registry.contracts import tool_contract, tool_definition
+from datus.utils.async_utils import drain_to_thread
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
@@ -107,7 +109,7 @@ class SemanticModelingResultRetryPolicy(NoRetryPolicy):
         ctx.last_successful_output = None
 
     def should_retry(self, ctx: StreamRunContext) -> bool:
-        return ctx.attempt < self.max_attempts and self.needs_confirmation(ctx)
+        return "turn_limit" not in ctx.extras and ctx.attempt < self.max_attempts and self.needs_confirmation(ctx)
 
     def next_prompt(self, ctx: StreamRunContext) -> str:
         if not self.delivery_available:
@@ -132,7 +134,7 @@ class _LegacySemanticModelingRetryPolicy(NoRetryPolicy):
         ctx.last_successful_output = None
 
     def should_retry(self, ctx: StreamRunContext) -> bool:
-        if self.node.semantic_plan_file_tool.turn_cancelled:
+        if "turn_limit" in ctx.extras or self.node.semantic_plan_file_tool.turn_cancelled:
             return False
         response_content = ctx.response_content
         payload = _parse_semantic_modeling_response(response_content, self.node.execution_mode)
@@ -233,11 +235,37 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 if self.osi_target_state.artifact_snapshot_path:
                     raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
+        self.checkpoints = SemanticCheckpoints(self.authoring_session, self.session_id, self.scope, self.session_subdir)
+        self.authoring_session.resume_target = self.checkpoints.restore
+        self._draft_notice = self.checkpoints.notice()
+
+    async def _stream_once(self, ctx: StreamRunContext) -> AsyncGenerator[ActionHistory, None]:
+        try:
+            async with aclosing(super()._stream_once(ctx)) as stream:
+                async for action in stream:
+                    yield action
+        except DatusException as exc:
+            if exc.code != ErrorCode.MODEL_MAX_TURNS_EXCEEDED:
+                raise
+        else:
+            if (ctx.last_successful_output or {}).get("stop_reason") != "max_turns":
+                return
+        session = self.authoring_session
+        if self.semantic_plan_file_tool.turn_cancelled or session.repeat_limit_failure:
+            return
+        if not self._delivery_denied() and session.delivery_submission is not None:
+            ctx.last_successful_output = session.delivery_submission
+            return
+        ctx.extras["turn_limit"] = await drain_to_thread(self.checkpoints.interrupt)
+        # This terminal message is host-authored, independent of partial provider output.
+        ctx.last_successful_output = None
 
     async def cancel_semantic_authoring(self) -> None:
         self.authoring_session.discard_cancelled_delivery()
         await self.semantic_plan_file_tool.finish_review_commits()
         await asyncio.to_thread(self.authoring_session.rollback)
+        if self.semantic_plan_file_tool.turn_cancelled and hasattr(self, "checkpoints"):
+            self.checkpoints.clear(cancelled=True)
 
     async def execute_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
@@ -325,6 +353,8 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
     ) -> str:
         """Pass explicit target hints to the model."""
         parts = list(extra_enhanced_parts or [])
+        if notice := getattr(self, "_draft_notice", ""):
+            parts.append(notice)
         if self.authoring_scope == "datasets":
             parts.append(
                 "## Authoring Scope\n"
@@ -411,6 +441,8 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
         if self.semantic_plan_file_tool.turn_cancelled:
+            if hasattr(self, "checkpoints"):
+                self.checkpoints.clear(cancelled=True)
             error = self.semantic_plan_file_tool.cancel_error
             if not error and self.osi_target_state.artifact_snapshot_path:
                 error = "Could not restore the semantic model snapshot after cancelling the plan."
@@ -422,6 +454,15 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             )
         if outcome := self.authoring_session.repeat_failure_outcome(self.execution_mode):
             return SemanticModelingNodeResult(**outcome, tokens_used=self._extract_total_tokens(ctx.get_run_actions()))
+        if "turn_limit" in ctx.extras:
+            message, resumable = ctx.extras["turn_limit"]
+            return SemanticModelingNodeResult(
+                success=False,
+                response=message,
+                error=message,
+                resumable=resumable,
+                tokens_used=self._extract_total_tokens(ctx.get_run_actions()),
+            )
         response_content = ctx.response_content
         if isinstance(response_content, str) and not response_content.strip():
             response_content = ""
@@ -496,6 +537,8 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                     "status='generated' requires a changed semantic target or pending KB reconciliation."
                 )
             finalized = self._finalize_selected_osi_artifact()
+            if hasattr(self, "checkpoints"):
+                self.checkpoints.clear()
             if not self.osi_target_state.artifact_deleted:
                 semantic_model_files = [finalized]
             if plan_error := self._record_plan_outcome(completed=True):

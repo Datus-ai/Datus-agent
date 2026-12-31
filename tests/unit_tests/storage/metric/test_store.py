@@ -903,7 +903,7 @@ class TestMetricRAGSearch:
     @pytest.mark.parametrize(
         ("query", "expected_names", "max_tree_reads"),
         [
-            ("order_count", ["Order-Count", "order_count", "Order.Count"], 1),
+            ("order_count", ["Order-Count", "order_count", "order/count"], 1),
             ("missing_metric", [], 0),
         ],
     )
@@ -916,6 +916,7 @@ class TestMetricRAGSearch:
         expected_paths = {
             "Order-Count": ["Finance", "Revenue", "Orders", "Daily"],
             "order_count": ["Sales", "Orders", "Retail", "Daily"],
+            "order/count": ["Operations", "Wholesale"],
             "Order.Count": ["Operations", "Orders", "Support", "Daily"],
         }
         other_path = ["Operations", "Inventory", "Retail", "Daily"]
@@ -1088,7 +1089,7 @@ class TestMetricRAGSearch:
             with table._pool.connection() as connection:
                 lookup_indexes = connection.execute(
                     "SELECT count(*) AS n FROM pg_indexes WHERE tablename = %s AND indexname LIKE %s",
-                    (table.table_name.rsplit(".", 1)[-1], "%_lookup_key_btree"),
+                    (table.table_name.rsplit(".", 1)[-1], "%_lookup_key_v2_btree"),
                 ).fetchone()
                 labels = connection.execute(
                     "SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s AND indexdef LIKE %s",
@@ -1477,3 +1478,53 @@ class TestMetricRAGScopeReads:
                 release.set()
             rows = reader.result(timeout=5)
         assert [row["name"] for row in rows] == ["test_metric_1"]
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_strict_identifiers_and_ranked_tail_search(real_agent_config, monkeypatch, indexed):
+    from datus.storage.metric.store import MetricRAG, metric_lookup_key
+
+    assert metric_lookup_key("orders.revenue") != metric_lookup_key("orders_revenue")
+    rag = MetricRAG(real_agent_config)
+    names = ["orders.revenue", "returns.revenue", "items.revenue", "invoices.revenue", "orders_revenue"]
+    rag.store_batch(
+        [{**_make_metric(i), "name": name} for i, name in enumerate(names)]
+        + [
+            {**_make_metric(6, ["External"]), "name": "revenue"},
+            {**_make_metric(7), "name": "private.revenue", "is_hidden": True},
+        ]
+    )
+    real_agent_config.kb_search.metric_exact_index = indexed
+    if indexed:
+        rag.create_indices()
+    vector = Mock(return_value=[])
+    monkeypatch.setattr(rag.storage, "search_metrics", vector)
+    assert [r["name"] for r in rag.resolve_exact_metrics("REVENUE")] == ["revenue"]
+    assert {r["name"] for r in rag.resolve_exact_metrics("revenue", ["Finance"])} == set(names[:4])
+    assert [r["name"] for r in rag.resolve_exact_metrics("ORDERS.revenue")] == ["orders.revenue"]
+    assert [r["name"] for r in rag.resolve_exact_metrics("orders_revenue")] == ["orders_revenue"]
+    assert rag.resolve_exact_metrics("missing.revenue") == []
+    assert rag.resolve_exact_metrics("orders-revenue") == []
+    vector.assert_not_called()
+    ranked = rag.search_metrics("revenue", subject_path=["Finance"], top_n=1)
+    assert len(ranked) == 1 and ranked[0]["name"] in names[:4]
+    vector.assert_called_once()
+
+
+def test_legacy_non_null_dot_keys_migrate_once(real_agent_config, monkeypatch, _init_storage_backends):
+    if _init_storage_backends.vector_type != "lance":
+        pytest.skip("LanceDB schema migration")
+    from datus.storage.metric.store import MetricRAG
+
+    rag = MetricRAG(real_agent_config)
+    rag.store_batch([{**_make_metric(1), "name": "orders.revenue"}])
+    table = rag.storage.table
+    table.ensure_columns({"name_lookup_key": "'orders_revenue'", "id_lookup_key": "'orders_revenue'"})
+    prepare = Mock(wraps=rag.storage.prepare_exact_lookup)
+    monkeypatch.setattr(rag.storage, "prepare_exact_lookup", prepare)
+    real_agent_config.kb_search.metric_exact_index = True
+    rag.create_indices()
+    rag.create_indices()
+    assert prepare.call_count == 1
+    assert [r["name"] for r in rag.resolve_exact_metrics("orders.revenue")] == ["orders.revenue"]
+    assert rag.resolve_exact_metrics("orders_revenue") == []

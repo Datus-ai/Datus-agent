@@ -1619,13 +1619,13 @@ metrics:
         path = str(target.relative_to(tmp_path))
 
         assert SemanticModelEditingTools(tool.workspace).delete_osi_metrics(path, [" Revenue "]).success == 1
-        assert state.touched_metric_names == ["Revenue"]
+        assert state.touched_metric_names == ["revenue"]
 
         assert SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(path, json.dumps([metric])).success == 1
-        assert state.touched_metric_names == ["Revenue"]
+        assert state.touched_metric_names == ["revenue"]
 
         assert SemanticModelEditingTools(tool.workspace).delete_osi_metrics(path, ["revenue"]).success == 1
-        assert state.touched_metric_names == ["Revenue"]
+        assert state.touched_metric_names == ["revenue"]
         assert tool.workspace.rollback_failed_authoring() is True
         assert target.read_bytes() == original
         assert state.touched_metric_names == []
@@ -2042,3 +2042,37 @@ metrics:
         assert not result.success
         assert result.result["code"] == "semantic_model_target_invalid"
         assert "changed after selection" in result.error
+
+
+def test_raw_edit_nested_metrics_preserves_labels_and_qualified_identity(identity_tool):
+    from datus.utils.ossie_format import load_osi_yaml
+
+    tool, target, state, _ = identity_tool([])
+    original = target.read_text()
+    document = yaml.safe_load(original)
+    document["datasets"][0]["metrics"] = [dict(_osi_metric("total", "SUM(amount)"), display_name="ON")]
+    candidate = yaml.safe_dump(document, sort_keys=False).replace("'ON'", "ON")
+    assert tool.edit_file(str(target), original, candidate).success == 1
+    assert state.touched_metric_names == ["orders.total"]
+    identities = tool.workspace.ensure_metric_uids(str(target))
+    assert list(identities) == ["orders.total"]
+    assert load_osi_yaml(target.read_bytes())["datasets"][0]["metrics"][0]["display_name"] == "ON"
+    assert tool.edit_file(str(target), "'ON'", "001").success == 1
+    assert tool.workspace.ensure_metric_uids(str(target)) == identities
+    assert load_osi_yaml(target.read_bytes())["datasets"][0]["metrics"][0]["display_name"] == "001"
+    before = target.read_bytes()
+    assert not tool.edit_file(str(target), "name: total", "name: orders.total").success
+    bad = load_osi_yaml(before)
+    bad["datasets"][0]["metrics"][0]["nonportable_extensions"][0]["data"]["filter"] = "x"
+    rejected = tool.edit_file(str(target), before.decode(), yaml.safe_dump(bad, sort_keys=False))
+    assert rejected.success == 0 and "filter" in rejected.error
+    assert target.read_bytes() == before
+    assert tool.workspace.rollback_failed_authoring()
+    assert target.read_text() == original
+
+
+def test_raw_edit_repairs_dotted_root_without_moving_it(identity_tool):
+    tool, target, state, _ = identity_tool([_osi_metric("orders.old", "COUNT(*)")])
+    assert tool.edit_file(str(target), "name: orders.old", "name: repaired").success == 1
+    assert state.touched_metric_names == ["orders.old", "repaired"]
+    assert yaml.safe_load(target.read_bytes())["metrics"][0]["name"] == "repaired"

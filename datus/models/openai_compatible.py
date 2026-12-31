@@ -1416,20 +1416,14 @@ class OpenAICompatibleModel(LLMBaseModel):
                         ),
                     )
                 safe_errors = not getattr(run_config, "trace_include_sensitive_data", True)
-                try:
-                    with _agents_trace_baggage(agent_name):
-                        result = Runner.run_streamed(
-                            agent,
-                            input=prompt,
-                            max_turns=max_turns,
-                            session=session,
-                            run_config=run_config,
-                        )
-                except MaxTurnsExceeded as e:
-                    logger.error(f"Max turns exceeded in streaming: {str(e)}")
-                    raise DatusException(
-                        ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}
-                    ) from e
+                with _agents_trace_baggage(agent_name):
+                    result = Runner.run_streamed(
+                        agent,
+                        input=prompt,
+                        max_turns=max_turns,
+                        session=session,
+                        run_config=run_config,
+                    )
 
                 # _build_agent creates a fresh transport for each streaming run.
                 if isinstance(getattr(agent, "model", None), (DatusLitellmModel, DatusChatCompletionsModel)):
@@ -1880,6 +1874,8 @@ class OpenAICompatibleModel(LLMBaseModel):
                 # If we successfully complete, break out of retry loop
                 break
 
+            except MaxTurnsExceeded as exc:
+                raise DatusException(ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}) from exc
             except ExecutionInterrupted:
                 # User-initiated interrupt: propagate immediately, do not retry
                 raise

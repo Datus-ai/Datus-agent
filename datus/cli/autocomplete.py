@@ -28,7 +28,12 @@ from datus.tools.db_tools import connector_registry
 from datus.utils.constants import DBType
 from datus.utils.loggings import get_logger
 from datus.utils.path_utils import get_file_fuzzy_matches
-from datus.utils.reference_paths import REFERENCE_PATH_REGEX, normalize_reference_path
+from datus.utils.reference_paths import (
+    REFERENCE_PATH_REGEX,
+    normalize_reference_path,
+    quote_path_segment,
+    split_reference_path,
+)
 
 logger = get_logger(__name__)
 
@@ -388,6 +393,8 @@ class CustomPygmentsStyle(DefaultStyle):
 
 
 class DynamicAtReferenceCompleter(Completer):
+    qualified_leaves = False
+
     def __init__(self, max_completions=10, quote_leaf=False):
         self._data: Union[Dict[str, Any], List[str]] = {}
         self.flatten_data: Dict[str, Any] = {}
@@ -538,22 +545,33 @@ class DynamicAtReferenceCompleter(Completer):
         separator = "."
         levels = rest.split(separator)
         ends_with_sep = rest.endswith(separator)
+        if self.qualified_leaves and '"' in rest:
+            levels = split_reference_path(rest)
+            ends_with_sep = ends_with_sep and rest.count('"') % 2 == 0
+            if ends_with_sep:
+                levels.append("")
+            elif rest.count('"') % 2:
+                levels = split_reference_path(rest[: rest.rfind('"')]) + [rest[rest.rfind('"') :]]
 
-        if ends_with_sep:
-            prev_levels = levels[:-1]
-            prefix = ""
-            current_level = len(prev_levels) + 1
-        else:
-            prev_levels = levels[:-1]
-            prefix = levels[-1] if levels else ""
-            current_level = len(levels)
-        if current_level > max_level:
+        prefix = levels[-1] if levels else ""
+        current_level = len(levels)
+        if current_level > max_level and not self.qualified_leaves:
             return
         current_dict = data
-        for lvl in prev_levels:
-            current_dict = current_dict.get(lvl, {})
+        for index, lvl in enumerate(levels[:-1]):
+            child = current_dict.get(lvl)
+            if self.qualified_leaves and not isinstance(child, dict):
+                # Only subject folders consume levels. The remaining dots belong to the metric name.
+                prefix = separator.join(levels[index:])
+                current_level = index + 1
+                ends_with_sep = False
+                break
+            current_dict = child
             if not isinstance(current_dict, (dict, list)):
                 return
+        replace_length = len(prefix)
+        if self.qualified_leaves and prefix and rest.endswith(f'"{prefix}"'):
+            replace_length += 2
         # Handle case where last level is a list
         prefix_for_match = prefix.strip().lower()
         if self.quote_leaf:
@@ -591,10 +609,8 @@ class DynamicAtReferenceCompleter(Completer):
                 flat_keys = list(self.flatten_data.keys())
             deep_hits: List[str] = []
             for k in flat_keys:
-                # ``flatten_data`` uses ``/`` for metric / reference-sql paths
-                # and ``.`` for table paths; normalise to the dot form the
-                # completer advertises as ``separator``.
-                path = k.replace("/", ".")
+                # Keep segment boundaries until a qualified leaf has been quoted.
+                path = k if self.qualified_leaves else k.replace("/", ".")
                 if prefix_for_match in path.lower():
                     deep_hits.append(path)
                     if len(deep_hits) >= self.max_completions:
@@ -614,8 +630,11 @@ class DynamicAtReferenceCompleter(Completer):
             # completion on the same Tab stroke (``complete_while_typing``
             # reacts to the buffer change). Without this, users had to type
             # the separator manually between every layer.
+            if self.qualified_leaves:
+                is_last_level = not isinstance(current_dict[s], dict)
             if not is_last_level:
-                completion_text = f"{s}{separator}"
+                segment = quote_path_segment(s) if self.qualified_leaves else s
+                completion_text = f"{segment}{separator}"
                 display_text = completion_text
             else:
                 completion_text = self._format_leaf_for_completion(s)
@@ -626,7 +645,7 @@ class DynamicAtReferenceCompleter(Completer):
                 if len(display_text) > 30:
                     display_text = f"{display_text[:30]}..."
 
-            yield Completion(completion_text, display=display_text, start_position=-len(prefix))
+            yield Completion(completion_text, display=display_text, start_position=-replace_length)
 
 
 def insert_into_dict(data: Dict, keys: List[str], value: str) -> None:
@@ -832,7 +851,15 @@ def insert_into_dict_with_dict(data: Dict, keys: List[str], leaf_key: str, value
 
 
 class MetricsCompleter(DynamicAtReferenceCompleter):
-    """Dynamic completer specifically for tables and metrics"""
+    """Metric paths use slashes internally so qualified leaves stay intact."""
+
+    qualified_leaves = True
+
+    def format_path_for_completion(self, path: str) -> str:
+        parts = path.split("/")
+        return ".".join(
+            [*(quote_path_segment(part) for part in parts[:-1]), self._format_leaf_for_completion(parts[-1])]
+        )
 
     def __init__(self, agent_config: AgentConfig, sub_agent_name: str = ""):
         super().__init__(quote_leaf=True)
@@ -856,10 +883,13 @@ class MetricsCompleter(DynamicAtReferenceCompleter):
             if subject_path:
                 insert_into_dict_with_dict(result, subject_path, name, description)
                 max_depth = max(max_depth, len(subject_path) + 1)
+            else:
+                result[name] = description
 
             # Flatten key uses "/" separator
             flatten_key = "/".join(subject_path + [name]) if subject_path else name
             flatten[flatten_key] = {
+                "subject_path": subject_path,
                 "name": name,
                 "description": description,
             }
@@ -1154,6 +1184,9 @@ class AtReferenceCompleter(Completer):
         if parse_result["metrics"]:
             self.metric_completer._ensure_loaded()
             for key in parse_result["metrics"]:
+                logical_key = "/".join(split_reference_path(key))
+                if logical_key in self.metric_completer.flatten_data:
+                    key = logical_key
                 if key in self.metric_completer.flatten_data:
                     metrics.append(Metric.from_dict(self.metric_completer.flatten_data[key]))
         if parse_result["sqls"]:
@@ -1542,7 +1575,7 @@ class AtReferenceParser:
 
         # Extract Metric references
         for match in self.patterns["Metrics"].finditer(text):
-            path = normalize_reference_path(match.group(1))
+            path = ".".join(quote_path_segment(part) for part in split_reference_path(match.group(1)))
             if path:
                 results["metrics"].append(path)
 

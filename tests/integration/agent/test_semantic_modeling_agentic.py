@@ -525,3 +525,48 @@ def create_runtime(config, host):
         assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
     finally:
         await node.aclose()
+
+
+@pytest.mark.acceptance
+def test_dataset_metric_native_publication_and_source_recovery(tmp_path, monkeypatch, restore_storage_defaults):
+    from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
+    from datus.tools.semantic_tools.metric_identity import metric_uid
+    from datus.utils.ossie_format import load_osi_metric_yaml
+
+    config = _deterministic_dosi_config(tmp_path, monkeypatch)
+    node = SemanticModelingAgenticNode(config, execution_mode="workflow")
+    editor = node.semantic_model_editing_tools
+    path = "subject/semantic_models/orders/shop.yml"
+    target = config.path_manager.project_root / path
+    assert editor.upsert_osi_datasets(path, [_orders_dataset()], create_model_name="shop").success == 1
+    local = {"name": "revenue", "expression": {"sql": "SUM(amount)"}, "display_name": "001"}
+    result = editor.upsert_osi_metrics(path, [local], dataset="orders")
+    assert result.success == 1, result.error
+    assert result.result["created"] == ["orders.revenue"]
+    assert node._finalize_selected_osi_artifact() == path
+    prepared = prepare_metric_definitions(target.read_text(), ["orders.revenue"])
+    assert prepared["valid"], prepared
+    rag = MetricRAG(config)
+    (row,) = rag.resolve_exact_metrics("orders.revenue")
+    assert (row["name"], row["display_name"]) == ("orders.revenue", "001")
+    runtime = node.semantic_tools.runtime
+    source = runtime.read_metric_source("orders.revenue")
+    original = load_osi_metric_yaml(source.text)
+    assert original["name"] == "revenue"
+    assert metric_uid(original) == row["uid"]
+    assert runtime.delete_metric_source(source.name).deleted
+    assert runtime.restore_metric_source(source).created
+    restored = yaml.safe_load(target.read_text())
+    assert restored["datasets"][0]["metrics"] == [original]
+    assert not restored.get("metrics")
+    node.authoring_session.begin_turn()
+    assert node.bind_osi_semantic_model_target(path).success == 1
+    check = node.generation_tools.check_semantic_object_exists
+    assert check("orders.revenue", kind="metric").result["exists"] is True
+    assert check("returns.revenue", kind="metric").result["exists"] is False
+    removed = editor.delete_osi_semantic_model(path)
+    assert removed.success == 1, removed.error
+    assert removed.result["deleted_metrics"] == ["orders.revenue"]
+    assert node._finalize_selected_osi_artifact() == path
+    assert not target.exists()
+    assert MetricRAG(config).resolve_exact_metrics("orders.revenue") == []

@@ -52,6 +52,7 @@ from datus.tools.semantic_tools.dosi.errors import (
 )
 from datus.tools.semantic_tools.dosi.model import (
     document_model_names,
+    iter_metrics,
     iter_semantic_models,
     load_document,
     metric_payloads,
@@ -74,6 +75,7 @@ from datus.tools.semantic_tools.models import (
 )
 from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.utils.loggings import get_logger
+from datus.utils.ossie_format import load_osi_yaml
 
 logger = get_logger(__name__)
 
@@ -1158,7 +1160,7 @@ class DosiRuntime:
                     metric_names=metric_names,
                 )
             if payload.get("valid") and semantic_model_name:
-                document = yaml.safe_load(model_text) or {}
+                document = load_osi_yaml(model_text) or {}
                 names = document_model_names(document)
                 if semantic_model_name not in names:
                     payload["valid"] = False
@@ -1396,19 +1398,14 @@ class DosiRuntime:
                 except (OSError, TypeError, ValueError, yaml.YAMLError):
                     continue
             for model in iter_semantic_models(document):
-                metrics = model.get("metrics")
                 names = [
                     ("semantic_model", str(model.get("name") or "").strip()),
-                    *(
-                        ("metrics", str(metric.get("name") or "").strip())
-                        for metric in (metrics if isinstance(metrics, list) else [])
-                        if isinstance(metric, dict)
-                    ),
+                    *(("metrics", name) for name, _, _ in iter_metrics(model)),
                 ]
                 for location, name in names:
                     if not name:
                         continue
-                    owner = owners.setdefault((location, name), model_path)
+                    owner = owners.setdefault((location, name.lower() if location == "metrics" else name), model_path)
                     if owner == model_path or (
                         relevant_paths is not None and relevant_paths.isdisjoint({owner, model_path})
                     ):
@@ -1543,13 +1540,8 @@ class DosiRuntime:
             ref = document.get("semantic_model_ref")
             if isinstance(ref, dict) and isinstance(ref.get("document"), dict):
                 document = ref["document"]
-            declared = {
-                str(metric.get("name") or "").strip()
-                for model in iter_semantic_models(document)
-                for metric in model.get("metrics") or []
-                if isinstance(metric, dict)
-            }
-            matching = declared.intersection(metrics)
+            declared = {name.lower() for name, _, _ in iter_metrics(document)}
+            matching = {name for name in metrics if name.lower() in declared}
             if matching:
                 affected.update(matching)
                 errors[model_path] = error

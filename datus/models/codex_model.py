@@ -736,11 +736,6 @@ class CodexModel(LLMBaseModel):
                 agent_name=agent_kwargs["name"],
                 context_rewriter=context_rewriter,
             )
-            with _agents_trace_baggage(agent_kwargs["name"]):
-                result = Runner.run_streamed(
-                    agent, input=prompt, max_turns=max_turns, session=session, run_config=run_config
-                )
-
             # Stream events and yield ActionHistory objects
             temp_tool_calls = {}  # {call_id: {"tool_name": ..., "arguments": ...}}
             early_assistant_yielded = False
@@ -749,6 +744,11 @@ class CodexModel(LLMBaseModel):
             events = None
 
             try:
+                with _agents_trace_baggage(agent_kwargs["name"]):
+                    result = Runner.run_streamed(
+                        agent, input=prompt, max_turns=max_turns, session=session, run_config=run_config
+                    )
+
                 while not result.is_complete:
                     if interrupt_controller and interrupt_controller.is_interrupted:
                         from datus.cli.execution_state import ExecutionInterrupted

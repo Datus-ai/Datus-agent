@@ -15,6 +15,7 @@ NO MOCK EXCEPT LLM.
 
 from unittest.mock import MagicMock
 
+import pytest
 from prompt_toolkit.document import Document
 
 from datus.cli.autocomplete import (
@@ -1105,3 +1106,53 @@ class TestBangCompleter:
     def test_silent_without_bang_prefix(self):
         cli = _bang_cli(tools={"list_tables": _fake_tool("list_tables")})
         assert _complete(BangCompleter(cli), "list") == []
+
+
+def test_qualified_metric_round_trip_keeps_leaf_dots(real_agent_config, monkeypatch):
+    from datus.storage.metric.store import MetricRAG
+
+    rows = [{"subject_path": ["Sales", "Revenue"], "name": "orders.revenue", "description": "Total"}]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    metrics = completer.metric_completer
+    (key,) = metrics.fuzzy_match("revenue")
+    assert key == "Sales/Revenue/orders.revenue"
+    reference = "@Metrics " + metrics.format_path_for_completion(key)
+    assert reference == '@Metrics Sales.Revenue."orders.revenue"'
+    assert [c.text for c in metrics.get_completions(Document("revenue"), None)] == [reference.removeprefix("@Metrics ")]
+    assert [c.text for c in metrics.get_completions(Document('Sales.Revenue."orders.re'), None)] == ['"orders.revenue"']
+    _, matched, _, _ = completer.parse_at_context(reference)
+    assert [m.name for m in matched] == ["orders.revenue"]
+    (repeat,) = completer.get_completions(Document(reference), None)
+    assert reference[: repeat.start_position] + repeat.text == reference
+
+
+@pytest.mark.parametrize(
+    "typed, expected",
+    [
+        ("Sales.Revenue.orders.re", '"orders.revenue"'),
+        ("Sales.Revenue.orders.", '"orders.revenue"'),
+        ("orders.re", 'Sales.Revenue."orders.revenue"'),
+        ('Sales.Revenue."orders.re', '"orders.revenue"'),
+    ],
+)
+def test_qualified_metric_completion_replaces_entire_leaf(real_agent_config, typed, expected):
+    completer = AtReferenceCompleter(real_agent_config)
+    completer.metric_completer._apply_snapshot(
+        {"Sales": {"Revenue": {"orders.revenue": "Total", "orders_count": "Count"}}},
+        {"Sales/Revenue/orders.revenue": {}, "Sales/Revenue/orders_count": {}},
+        max_level=3,
+    )
+    text = f"Show @Metrics {typed}"
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.text == expected
+    assert text[: completion.start_position] + completion.text == 'Show @Metrics Sales.Revenue."orders.revenue"'
+
+
+def test_qualified_metric_without_subject_replaces_unquoted_suffix(real_agent_config):
+    completer = AtReferenceCompleter(real_agent_config)
+    completer.metric_completer._apply_snapshot({"orders.revenue": "Total"}, {"orders.revenue": {}}, max_level=1)
+    text = "@Metrics orders.re"
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.text == '"orders.revenue"'
+    assert text[: completion.start_position] + completion.text == '@Metrics "orders.revenue"'

@@ -21,13 +21,25 @@ from datus.tools.semantic_tools.dosi.authoring import (
     materialize_derived_metric_expressions,
     validate_derived_metric_dialects,
 )
-from datus.tools.semantic_tools.dosi.model import datus_payload, load_document_source
+from datus.tools.semantic_tools.dosi.model import (
+    datus_payload,
+    iter_metrics,
+    load_document_source,
+    validate_declarations,
+)
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import (
     ensure_metric_uid,
     validate_metric_uids,
 )
-from datus.utils.ossie_format import CURRENT_VERSION, EXTENSIONS, upgrade_dataset, upgrade_document, upgrade_extensions
+from datus.utils.ossie_format import (
+    CURRENT_VERSION,
+    EXTENSIONS,
+    load_osi_yaml,
+    upgrade_dataset,
+    upgrade_document,
+    upgrade_extensions,
+)
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
@@ -106,6 +118,7 @@ class OsiDatasetInput(_OsiNamedInput):
     fields: NotRequired[list[OsiFieldInput]]
     primary_key: NotRequired[list[str]]
     unique_keys: NotRequired[list[list[str]]]
+    metrics: NotRequired[list[dict[str, Any]]]
 
 
 class OsiMetricInput(_OsiNamedInput):
@@ -222,7 +235,7 @@ class SemanticModelEditingTools:
             raise ValueError("The model changed before deletion.")
         inspected = target.read_bytes()
         try:
-            doc = yaml.safe_load(inspected)
+            doc = load_osi_yaml(inspected)
         except (UnicodeError, yaml.YAMLError):
             doc = None
         doc = doc if isinstance(doc, dict) else {}
@@ -240,10 +253,7 @@ class SemanticModelEditingTools:
         if not name and isinstance(doc.get("semantic_model"), dict):
             name = doc["semantic_model"].get("name")
         name = name.strip() if isinstance(name, str) else ""
-        metrics = doc.get("metrics")
-        declared = (
-            [m["name"] for m in metrics if isinstance(m, dict) and m.get("name")] if isinstance(metrics, list) else []
-        )
+        declared = [full_name for full_name, _, _ in iter_metrics(doc)]
         check = find_semantic_model_references(
             workspace.agent_config, target, name, path_allowed=workspace.path_allowed
         )
@@ -320,7 +330,7 @@ class SemanticModelEditingTools:
         Args:
             path: Exact project path of the OSI semantic-model YAML file.
             datasets_json: Non-empty array of complete OSI dataset objects.
-            create_model_name: Exact name for a new model. The file must not already exist.
+            create_model_name: Exact name for a new model. May be repeated when resuming its interrupted creation.
         """
         resolved = self.workspace.resolve_path(path)
         target_path = resolved.resolved
@@ -390,7 +400,7 @@ class SemanticModelEditingTools:
                     "metrics": [],
                 }
             else:
-                if create_name:
+                if create_name and not (state is not None and state.is_resumed_creation(target_path, create_name)):
                     return FuncToolResult(success=0, error=f"Target already exists: {resolved.display}")
                 if not target_path.is_file():
                     return FuncToolResult(
@@ -399,7 +409,7 @@ class SemanticModelEditingTools:
                     )
                 try:
                     original_content = target_path.read_bytes()
-                    document = yaml.safe_load(original_content.decode("utf-8"))
+                    document = load_osi_yaml(original_content.decode("utf-8"))
                 except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                     return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
@@ -420,6 +430,7 @@ class SemanticModelEditingTools:
             ):
                 return FuncToolResult(success=0, error="datasets must be a list of dataset objects")
 
+            previous = copy.deepcopy(model)
             dataset_indexes = {
                 str(dataset.get("name") or "").strip(): index
                 for index, dataset in enumerate(existing_datasets)
@@ -429,11 +440,20 @@ class SemanticModelEditingTools:
             updated: List[str] = []
             unchanged: List[str] = []
             for name, dataset in incoming_by_name.items():
+                prior_metrics = (
+                    existing_datasets[dataset_indexes[name]].get("metrics", []) if name in dataset_indexes else []
+                )
+                if dataset.get("metrics", prior_metrics) != prior_metrics:
+                    return FuncToolResult(
+                        success=0, error="Use upsert_osi_metrics with dataset to change dataset metrics."
+                    )
                 if name in dataset_indexes:
                     index = dataset_indexes[name]
                     # Dataset-scoped metrics are opaque to the dataset authoring tool.
-                    if "metrics" not in dataset and "metrics" in existing_datasets[index]:
+                    if "metrics" in existing_datasets[index]:
                         dataset["metrics"] = existing_datasets[index]["metrics"]
+                    else:
+                        dataset.pop("metrics", None)
                     if existing_datasets[index] == dataset:
                         unchanged.append(name)
                     else:
@@ -444,6 +464,11 @@ class SemanticModelEditingTools:
                     existing_datasets.append(dataset)
                     created.append(name)
 
+            try:
+                validate_declarations(model, previous)
+                validate_metric_uids(model)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             if created or updated:
                 model["datasets"] = existing_datasets
                 validation_error = self.workspace.validate_document(document)
@@ -534,7 +559,7 @@ class SemanticModelEditingTools:
                 )
             try:
                 original_content = target_path.read_bytes()
-                document = yaml.safe_load(original_content.decode("utf-8"))
+                document = load_osi_yaml(original_content.decode("utf-8"))
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
@@ -568,6 +593,12 @@ class SemanticModelEditingTools:
             ]
             already_absent = [name for name in requested if name.casefold() not in deleted_keys]
 
+            removed_metrics = [
+                name
+                for name, _, _ in iter_metrics(
+                    {"datasets": [d for d in existing_datasets if d not in remaining_datasets]}
+                )
+            ]
             if deleted:
                 model["datasets"] = remaining_datasets
                 validation_error = self.workspace.validate_document(document)
@@ -593,6 +624,8 @@ class SemanticModelEditingTools:
             self.workspace.notify_mutation(target_path)
             if self.workspace.target_state is not None and self.workspace.target_state.bound is not None:
                 self.workspace.target_state.record_dataset_touch(target_path, serialized_content, requested)
+            if removed_metrics and self.workspace.target_state is not None:
+                self.workspace.target_state.record_metric_touch(target_path, serialized_content, removed_metrics)
 
         return FuncToolResult(
             result={
@@ -611,7 +644,7 @@ class SemanticModelEditingTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def upsert_osi_metrics(self, path: str, metrics_json: list[OsiMetricInput]) -> FuncToolResult:
+    def upsert_osi_metrics(self, path: str, metrics_json: list[OsiMetricInput], dataset: str = "") -> FuncToolResult:
         """Create or update metrics in an existing OSI semantic-model file.
 
         Pass metrics_json as a non-empty array of complete OSI metric objects,
@@ -632,8 +665,10 @@ class SemanticModelEditingTools:
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
-            metrics_json: Non-empty array of complete OSI metric objects.
+            metrics_json: Non-empty array of complete OSI metric objects with short names.
+            dataset: Existing dataset for local metrics with explicit expressions. Omit for model metrics.
         """
+        dataset = dataset.strip()
         resolved = self.workspace.resolve_path(path)
         policy_error = self.workspace.reject_write_policy(resolved)
         if policy_error is not None:
@@ -655,6 +690,10 @@ class SemanticModelEditingTools:
             name = str(metric.get("name") or "").strip()
             if not name:
                 return FuncToolResult(success=0, error=f"metrics_json[{index}].name is required")
+            if "." in name:
+                return FuncToolResult(
+                    success=0, error="Pass a short metric name without dots and supply dataset separately."
+                )
             if name in incoming_by_name:
                 return FuncToolResult(success=0, error=f"metrics_json contains duplicate metric name: {name}")
             try:
@@ -699,7 +738,7 @@ class SemanticModelEditingTools:
 
             try:
                 original_content = target_path.read_bytes()
-                document = yaml.safe_load(original_content.decode("utf-8"))
+                document = load_osi_yaml(original_content.decode("utf-8"))
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
@@ -714,7 +753,17 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error="OSI document must contain one root model with datasets")
 
             model = models[0]
-            existing_metrics = model["metrics"] if "metrics" in model else []
+            previous_model = copy.deepcopy(model)
+            owner = model
+            if dataset:
+                datasets = model.get("datasets")
+                if not isinstance(datasets, list):
+                    return FuncToolResult(success=0, error="datasets must be a list of dataset objects")
+                matches = [d for d in datasets if isinstance(d, dict) and d.get("name") == dataset]
+                if len(matches) != 1:
+                    return FuncToolResult(success=0, error=f"Expected exactly one existing dataset named {dataset!r}.")
+                owner = matches[0]
+            existing_metrics = owner.get("metrics", [])
             if not isinstance(existing_metrics, list) or any(
                 not isinstance(metric, dict) for metric in existing_metrics
             ):
@@ -740,11 +789,12 @@ class SemanticModelEditingTools:
                         candidate_metrics.append(metric)
                     else:
                         candidate_metrics[index] = metric
-                validate_metric_uids(candidate_metrics)
+                owner["metrics"] = candidate_metrics
+                validate_declarations(model, previous_model)
+                validate_metric_uids(model)
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
 
-            model["metrics"] = candidate_metrics
             if materialized_metrics:
                 try:
                     expressions = materialize_derived_metric_expressions(document, materialized_metrics)
@@ -762,6 +812,8 @@ class SemanticModelEditingTools:
             unchanged: List[str] = []
             for name, metric in incoming_by_name.items():
                 index = metric_indexes.get(name)
+                if dataset:
+                    name = f"{dataset}.{name}"
                 if index is None:
                     created.append(name)
                 elif existing_metrics[index] == metric:
@@ -800,7 +852,7 @@ class SemanticModelEditingTools:
                 self.workspace.target_state.record_metric_touch(
                     target_path,
                     serialized_content,
-                    list(incoming_by_name),
+                    [f"{dataset}.{name}" if dataset else name for name in incoming_by_name],
                 )
 
         return FuncToolResult(
@@ -825,7 +877,7 @@ class SemanticModelEditingTools:
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
-            metric_names: Exact metric names to remove from the model.
+            metric_names: Full names to remove, including the dataset prefix for local metrics.
         """
         resolved = self.workspace.resolve_path(path)
         policy_error = self.workspace.reject_write_policy(resolved)
@@ -876,7 +928,7 @@ class SemanticModelEditingTools:
 
             try:
                 original_content = target_path.read_bytes()
-                document = yaml.safe_load(original_content.decode("utf-8"))
+                document = load_osi_yaml(original_content.decode("utf-8"))
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
@@ -891,26 +943,15 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error="OSI document must contain one root model with datasets")
 
             model = models[0]
-            existing_metrics = model["metrics"] if "metrics" in model else []
-            if not isinstance(existing_metrics, list) or any(
-                not isinstance(metric, dict) for metric in existing_metrics
-            ):
-                return FuncToolResult(success=0, error="metrics must be a list of metric objects")
-
             requested_set = {normalize_metric_name(name) for name in requested}
-            deleted = [
-                str(metric.get("name") or "").strip()
-                for metric in existing_metrics
-                if normalize_metric_name(metric.get("name")) in requested_set
-            ]
-            deleted_set = {normalize_metric_name(name) for name in deleted}
-            remaining_metrics = [
-                metric for metric in existing_metrics if normalize_metric_name(metric.get("name")) not in requested_set
-            ]
-            already_absent = [name for name in requested if normalize_metric_name(name) not in deleted_set]
-
+            deleted = []
+            for name, metric, owner in list(iter_metrics(model)):
+                if normalize_metric_name(name) in requested_set:
+                    owner.remove(metric)
+                    deleted.append(name)
+            deleted_names = {normalize_metric_name(name): name for name in deleted}
+            already_absent = [name for name in requested if normalize_metric_name(name) not in deleted_names]
             if deleted:
-                model["metrics"] = remaining_metrics
                 validation_error = self.workspace.validate_document(document)
                 if validation_error:
                     return FuncToolResult(
@@ -931,7 +972,8 @@ class SemanticModelEditingTools:
             # Even a byte-preserving retry invalidates old publication evidence:
             # the requested names may still exist as stale rows in the KB.
             self.workspace.notify_mutation(target_path)
-            self.workspace.target_state.record_metric_touch(target_path, serialized_content, requested)
+            touched = [deleted_names.get(normalize_metric_name(name), name) for name in requested]
+            self.workspace.target_state.record_metric_touch(target_path, serialized_content, touched)
 
         return FuncToolResult(
             result={
@@ -940,10 +982,6 @@ class SemanticModelEditingTools:
                 "requested": requested,
                 "deleted": deleted,
                 "already_absent": already_absent,
-                "remaining": [
-                    str(metric.get("name") or "").strip()
-                    for metric in remaining_metrics
-                    if str(metric.get("name") or "").strip()
-                ],
+                "remaining": [name for name, _, _ in iter_metrics(model)],
             }
         )

@@ -52,13 +52,13 @@ from datus.tools.db_tools.capabilities import supports_namespace
 from datus.tools.db_tools.connection_scope import adapter_impersonation_scope
 from datus.tools.db_tools.db_manager import DBManager
 from datus.tools.db_tools.duckdb_connector import DUCKDB_OPEN_DEADLINE
-from datus.tools.semantic_tools.dosi.model import iter_semantic_models
+from datus.tools.semantic_tools.dosi.model import iter_metrics, iter_semantic_models, validate_declarations
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_int, coerce_positive_seconds
 from datus.utils.exceptions import DatusException
 from datus.utils.exceptions import ErrorCode as DbErrorCode
 from datus.utils.loggings import get_logger
-from datus.utils.ossie_format import LEGACY_VERSION
+from datus.utils.ossie_format import LEGACY_VERSION, load_osi_yaml
 from datus.utils.sql_utils import parse_table_name_parts
 from datus.utils.text_utils import redact_uri
 from datus.utils.time_utils import now_utc_iso
@@ -955,11 +955,25 @@ class DatasourceService:
         return config
 
     @staticmethod
-    def _osi_candidate_identity(yaml_content: str) -> tuple[Optional[str], bool, Optional[str]]:
+    def _previous_osi_model(semantic_model_path: Path) -> Any:
+        try:
+            previous = load_osi_yaml(semantic_model_path.read_bytes()) if semantic_model_path.is_file() else None
+        except (UnicodeError, yaml.YAMLError):
+            previous = None
+        if (
+            isinstance(previous, dict)
+            and isinstance(previous.get("semantic_model"), list)
+            and previous["semantic_model"]
+        ):
+            previous = previous["semantic_model"][0]
+        return previous
+
+    @staticmethod
+    def _osi_candidate_identity(yaml_content: str, previous: Any = None) -> tuple[Optional[str], bool, Optional[str]]:
         """Return ``(model_name, has_metrics, error)`` for one OSI API candidate."""
 
         try:
-            document = yaml.safe_load(yaml_content)
+            document = load_osi_yaml(yaml_content)
         except yaml.YAMLError as exc:
             return None, False, str(exc)
         if isinstance(document, dict) and "semantic_model" in document:
@@ -972,7 +986,11 @@ class DatasourceService:
         model_name = str(model.get("name") or "").strip()
         if not model_name:
             return None, False, "Semantic model name is required"
-        return model_name, bool(model.get("metrics")), None
+        try:
+            validate_declarations(model, previous)
+        except ValueError as exc:
+            return model_name, False, str(exc)
+        return model_name, any(iter_metrics(model)), None
 
     @staticmethod
     def _revision_matches(expected_revision: str, current_revision: str) -> bool:
@@ -989,13 +1007,12 @@ class DatasourceService:
         semantic_model_path: Path,
     ) -> tuple[bool, List[str], Optional[str], bool]:
         """Validate submitted content without mutating the live artifact."""
-        del semantic_model_path
-
+        previous = self._previous_osi_model(semantic_model_path)
         is_valid, errors = self._validate_dosi_semantic_yaml(request.yaml)
         if not is_valid:
             return False, errors, None, False
 
-        model_name, has_metrics, identity_error = self._osi_candidate_identity(request.yaml)
+        model_name, has_metrics, identity_error = self._osi_candidate_identity(request.yaml, previous)
         if identity_error:
             errors = [*errors, identity_error]
             is_valid = False
@@ -1053,7 +1070,7 @@ class DatasourceService:
             yaml_content = content.decode("utf-8")
             declared_name = None
             try:
-                document = yaml.safe_load(yaml_content)
+                document = load_osi_yaml(yaml_content)
                 models = list(iter_semantic_models(document)) if isinstance(document, dict) else []
                 if len(models) == 1:
                     declared_name = str(models[0].get("name") or "").strip() or None
@@ -1185,7 +1202,7 @@ class DatasourceService:
             # Keep the verified input bytes for current documents. Legacy text
             # upgrades in memory in Dosi, so persist the upgraded format here too.
             try:
-                document = yaml.safe_load(request.yaml)
+                document = load_osi_yaml(request.yaml)
                 if document.get("version") == LEGACY_VERSION or "semantic_model" in document:
                     from datus.tools.semantic_tools.dosi.engine import load_binding
 
@@ -1324,10 +1341,11 @@ class DatasourceService:
         from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
 
         try:
-            self._resolve_writable_semantic_model_file(request.semantic_model_file)
+            target = self._resolve_writable_semantic_model_file(request.semantic_model_file)
             if len(request.yaml) > 5_000_000:
                 raise ValueError("Candidate model exceeds the 5 MB editor limit")
-            model_name, _, identity_error = self._osi_candidate_identity(request.yaml)
+            previous = self._previous_osi_model(target)
+            model_name, _, identity_error = self._osi_candidate_identity(request.yaml, previous)
             if identity_error:
                 raise ValueError(identity_error)
             if request.semantic_model_name and request.semantic_model_name != model_name:
@@ -1339,6 +1357,7 @@ class DatasourceService:
                 request.changed_metrics,
                 rename_from=request.rename_from,
                 rename_to=request.rename_to,
+                previous=previous,
             )
             return Result(success=True, data=PrepareMetricDefinitionsData(**result))
         except ValueError as exc:

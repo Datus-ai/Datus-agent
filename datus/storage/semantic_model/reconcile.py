@@ -522,11 +522,12 @@ def _declared_objects(yaml_path: str) -> Optional[OsiDocument]:
     from datus.tools.semantic_tools.dosi.files import file_engine
     from datus.tools.semantic_tools.dosi.model import iter_semantic_models
     from datus.tools.semantic_tools.exceptions import SemanticCoreException
-    from datus.tools.semantic_tools.osi_document import _load_osi_yaml, _parse_osi_metadata
+    from datus.tools.semantic_tools.osi_document import _parse_osi_metadata
+    from datus.utils.ossie_format import load_osi_yaml
 
     file_engine(yaml_path, allow_invalid=True)
     try:
-        doc = _load_osi_yaml(Path(yaml_path))
+        doc = load_osi_yaml(Path(yaml_path).read_bytes())
         model = next(iter_semantic_models(doc), None)
         return _parse_osi_metadata(model) if model is not None else None
     except (yaml.YAMLError, ValueError, TypeError, AttributeError) as exc:

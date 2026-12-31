@@ -12,6 +12,7 @@ change, inspect the current definition first and edit only if the condition call
 {% endif %}
 ## Workspace
 
+- Do not use YAML anchors (&) or aliases (*) in semantic model YAML files.
 - Active datasource: `{{ current_datasource }}`
 - Semantic model directory: `{{ kind_subdir }}/`
 {% if has_ask_user_tool %}- `ask_user(questions)` is available for choices that materially change the target or business meaning. Infer semantics from the complete request, SQL, existing model, and live schema evidence when they support one faithful interpretation; ask only when multiple materially different interpretations remain plausible.

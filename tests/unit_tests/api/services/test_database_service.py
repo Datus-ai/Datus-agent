@@ -349,7 +349,7 @@ class TestSemanticLayerServiceBranches:
         with patch("datus.tools.func_tool.generation_tools.GenerationTools") as tools:
             tools.return_value.sync_osi_to_db.return_value = {"success": True}
             result = await service.save_semantic_model(request)
-        assert result.success, result.errorMessage
+        assert result.success is True, result.errorMessage
         saved = yaml.safe_load(target.read_bytes())
         assert saved["version"] == "0.3.0.dev0"
         assert saved["datasets"][0]["nonportable_extensions"] == [{"vendor_name": "ACME", "data": {"nested": {"k": 2}}}]
@@ -920,7 +920,7 @@ def test_catalog_lists_and_describes_a_live_sqlite_view(real_agent_config):
         )
         with patch.object(svc.db_manager, "get_connections", return_value=connector):
             catalog = svc.list_databases(ListDatabasesInput())
-        assert catalog.success
+        assert catalog.success is True
         assert {obj.name: obj.kind for row in catalog.data.databases for obj in row.objects} == {
             "orders": "table",
             "order_ids": "view",
@@ -928,7 +928,7 @@ def test_catalog_lists_and_describes_a_live_sqlite_view(real_agent_config):
 
         with patch.object(svc, "_connector_for", return_value=(connector, connector.database_name)):
             detail = svc.get_table_schema("order_ids")
-        assert detail.success
+        assert detail.success is True
         assert [col.name for col in detail.data.table.columns] == ["id"]
     finally:
         connector.close()
@@ -1883,3 +1883,73 @@ def test_impersonation_refuses_catalog_reads_before_cache_or_driver(real_agent_c
     assert "impersonation" in result.errorMessage.lower()
     get_schema.assert_not_called()
     test_connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dataset_only_metric_uses_full_validation_and_verbatim_save(tmp_path):
+    service = _service(models_root=tmp_path)
+    target, selector = _write_model(tmp_path, _flat_osi_yaml())
+    candidate = yaml.safe_load(target.read_text())
+    candidate["datasets"][0]["metrics"] = [{"name": "total", "expression": {"sql": "COUNT(id)"}}]
+    text = "# retain comments\n" + yaml.safe_dump(candidate, sort_keys=False)
+    service._full_osi_validation = MagicMock(return_value=(True, {"valid": True}, ""))
+    with patch("datus.tools.func_tool.generation_tools.GenerationTools") as tools:
+        tools.return_value.sync_osi_to_db.return_value = {"success": True}
+        result = await service.save_semantic_model(SaveSemanticModelInput(semantic_model_file=selector, yaml=text))
+    assert result.success is True and target.read_text() == text
+    assert service._full_osi_validation.call_args.kwargs["has_metrics"] is True
+
+
+@pytest.mark.asyncio
+async def test_authoritative_save_allows_only_unchanged_or_repaired_legacy_names(tmp_path):
+    service = _service(models_root=tmp_path)
+    old = _flat_osi_yaml(metric_name="orders.count")
+    target, selector = _write_model(tmp_path, old)
+    service._validate_dosi_semantic_yaml = MagicMock(return_value=(True, []))
+    service._full_osi_validation = MagicMock(return_value=(True, {"valid": True}, ""))
+
+    async def save(text):
+        return await service.save_semantic_model(SaveSemanticModelInput(semantic_model_file=selector, yaml=text))
+
+    changed = await save(old.replace("COUNT(orders.id)", "SUM(orders.id)"))
+    assert changed.success is False and "dot" in changed.errorMessage
+    assert target.read_text() == old
+    with patch("datus.tools.func_tool.generation_tools.GenerationTools") as tools:
+        tools.return_value.sync_osi_to_db.return_value = {"success": True}
+        retained = await save(old + "description: New\n")
+        assert retained.success is True
+        repaired = await save(_flat_osi_yaml(metric_name="count"))
+        assert repaired.success is True
+        reintroduced = await save(old)
+    assert reintroduced.success is False and "dot" in reintroduced.errorMessage
+    assert target.read_text() == _flat_osi_yaml(metric_name="count")
+
+
+@pytest.mark.asyncio
+async def test_nested_metric_prepare_and_save_share_rc1_boundary(tmp_path):
+    from datus.api.models.table_models import PrepareMetricDefinitionsInput
+
+    service = _service(models_root=tmp_path)
+    original = _flat_osi_yaml()
+    target, selector = _write_model(tmp_path, original)
+    candidate = yaml.safe_load(original)
+    metric = {"name": "total", "expression": {"sql": "COUNT(id)"}}
+    candidate["datasets"][0]["metrics"] = [metric]
+
+    async def prepare():
+        return await service.prepare_metric_definitions(
+            PrepareMetricDefinitionsInput(
+                semantic_model_file=selector, yaml=yaml.safe_dump(candidate), changed_metrics=["orders.total"]
+            )
+        )
+
+    prepared = await prepare()
+    assert prepared.success is True and prepared.data.valid is True
+    metric["nonportable_extensions"] = [{"vendor_name": "DATUS", "data": {"fill_nulls_with": 0}}]
+    denied = await prepare()
+    assert denied.success is False and "fill_nulls_with" in denied.errorMessage
+    rejected = await service.save_semantic_model(
+        SaveSemanticModelInput(semantic_model_file=selector, yaml=yaml.safe_dump(candidate))
+    )
+    assert rejected.success is False and "fill_nulls_with" in rejected.errorMessage
+    assert target.read_text() == original
