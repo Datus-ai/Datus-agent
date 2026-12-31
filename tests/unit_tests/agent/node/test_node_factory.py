@@ -18,10 +18,12 @@ from datus.agent.node.node_factory import (
     _visible_subagent_names,
     create_interactive_node,
     create_node_input,
+    supports_interactive_plan_mode,
     supports_plan_mode,
 )
 from datus.configuration.node_type import NodeType
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput, AskMetricsNodeResult
+from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -819,6 +821,8 @@ def test_explicit_analytics_kind_wins_over_the_other_analytics_name(real_agent_c
     "node_type, tools, expected",
     [
         ("chat", None, True),
+        ("decision_analysis", None, False),
+        ("configurable", None, False),
         ("chat", "db_tools.*, filesystem_tools", True),
         ("gen_sql", "db_tools.*", True),
         ("gen_sql", "filesystem_tools.edit_file", False),
@@ -831,3 +835,30 @@ def test_explicit_analytics_kind_wins_over_the_other_analytics_name(real_agent_c
 )
 def test_plan_mode_respects_node_defaults_and_host_tool_selection(node_type, tools, expected):
     assert supports_plan_mode(node_type, tools) is expected
+
+
+@pytest.mark.parametrize(
+    "name, declared, expected",
+    [("alias", "chat", True), ("semantic_modeling", "gen_sql", False), ("alias", "unknown", False)],
+)
+def test_named_host_plan_capability_follows_factory_dispatch(name, declared, expected):
+    assert supports_plan_mode(declared, "db_tools.*", subagent_name=name) is expected
+
+
+def test_plugin_plan_capability_respects_local_overrides(real_agent_config, plugin_env):
+    plugin_env(
+        "research",
+        """manifest_version: 1
+agents:
+  researcher:
+    tools: [write_file]
+    scoped_context:
+      project_files: [".datus/plans/*.md"]
+""",
+    )
+    node = {"type": "configurable", "source": {"plugin": "research", "agent": "researcher"}}
+    real_agent_config.agentic_nodes["research_alias"] = node
+    assert supports_interactive_plan_mode("research_alias", real_agent_config)
+
+    node["tools"] = []
+    assert not supports_interactive_plan_mode("research_alias", real_agent_config)

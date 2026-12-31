@@ -588,6 +588,22 @@ class TestListAgents:
             "sql_only": {"type": "gen_sql", "tools": "filesystem_tools.read_file"},
             "legacy": {"description": "defaults to SQL"},
             "custom": {"type": "configurable"},
+            "drafts": {
+                "type": "configurable",
+                "tools": ["filesystem_tools.write_file"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "editor": {
+                "type": "configurable",
+                "tools": ["edit_file"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "docs": {
+                "type": "configurable",
+                "tools": ["write_file"],
+                "scoped_context": {"project_files": ["docs/**"]},
+            },
+            "semantic_modeling": {"node_class": "gen_sql"},
             "no_files": {"type": "chat", "tools": "db_tools.*"},
             "unknown": {"type": "unknown"},
         }
@@ -599,14 +615,18 @@ class TestListAgents:
         for name, expected in {
             "gen_sql": True,
             "ask_metrics": False,
-            "decision_analysis": True,
+            "decision_analysis": False,
             "reader": False,
             "writer": True,
             "restricted": False,
             "sql_only": False,
             "legacy": True,
-            "custom": True,
-            "no_files": False,
+            "custom": False,
+            "drafts": True,
+            "editor": False,
+            "docs": False,
+            "semantic_modeling": False,
+            "no_files": True,
             "unknown": False,
         }.items():
             detail = await svc.get_agent(name, real_agent_config)

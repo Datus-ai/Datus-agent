@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from datus.agent.node.node_factory import supports_plan_mode
+from datus.agent.node.node_factory import supports_interactive_plan_mode
 from datus.api.models.agent_models import CreateAgentInput, EditAgentInput
 from datus.api.models.base_models import Result
 from datus.configuration.agent_config import AgentConfig
@@ -60,13 +60,6 @@ BUILTIN_SUBAGENTS = SYS_SUB_AGENTS - HIDDEN_SYS_SUB_AGENTS
 def _available_builtin_subagents(agent_config: AgentConfig) -> set[str]:
     """Return user-visible builtins."""
     return set(BUILTIN_SUBAGENTS)
-
-
-def _agent_supports_plan_mode(agent_config: AgentConfig, name: str) -> bool:
-    node = (agent_config.agentic_nodes or {}).get(name) or {}
-    default_type = name if name in SYS_SUB_AGENTS else "gen_sql"
-    node_type = node.get("node_class") or node.get("type") or default_type
-    return supports_plan_mode(node_type, node.get("tools"))
 
 
 # Curated list of categories surfaced through GET /agent/use_tools' ``tool_types``
@@ -795,7 +788,7 @@ class AgentService:
                         "id": agent_id,
                         "name": agent_id,
                         "type": "builtin",
-                        "supports_plan_mode": _agent_supports_plan_mode(agent_config, agent_id),
+                        "supports_plan_mode": supports_interactive_plan_mode(agent_id, agent_config),
                         "description": BUILTIN_SUBAGENT_DESCRIPTIONS.get(agent_id, ""),
                         "created_at": None,
                         "tools": [],
@@ -838,7 +831,7 @@ class AgentService:
                     "id": agent_id,
                     "name": agent_id,
                     "type": agent_type,
-                    "supports_plan_mode": _agent_supports_plan_mode(agent_config, agent_id),
+                    "supports_plan_mode": supports_interactive_plan_mode(agent_id, agent_config),
                     "description": _read_description(agent),
                     "created_at": created_at,
                     "tools": _parse_tools(agent.get("tools")),
@@ -858,7 +851,7 @@ class AgentService:
                 "id": name,
                 "name": name,
                 "type": "builtin",
-                "supports_plan_mode": _agent_supports_plan_mode(agent_config, name),
+                "supports_plan_mode": supports_interactive_plan_mode(name, agent_config),
                 "description": BUILTIN_SUBAGENT_DESCRIPTIONS.get(name, ""),
             }
             for name in sorted(_available_builtin_subagents(agent_config))
@@ -871,7 +864,7 @@ class AgentService:
                 "id": name,
                 "name": name,
                 "type": node.get("type", "gen_sql"),
-                "supports_plan_mode": _agent_supports_plan_mode(agent_config, name),
+                "supports_plan_mode": supports_interactive_plan_mode(name, agent_config),
                 "description": _read_description(node),
             }
             for name, node in sorted(agentic_nodes.items())
