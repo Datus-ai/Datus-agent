@@ -46,7 +46,7 @@ For a question such as “What was revenue last month?”, the agent identifies 
 | | Datus Agent | [DOSI](https://dosi.datus.ai/) | [Apache Ossie](https://ossie.apache.org/) |
 |---|---|---|---|
 | Role | Data engineering agent | Semantic layer engine | Semantic interchange specification |
-| Modeling | Authors and maintains models from warehouse schemas and SQL history with `semantic_modeling` | Validates compatible models against its [semantic contract](https://dosi.datus.ai/semantics/) | Defines how to represent datasets, relationships, [metrics](https://dosi.datus.ai/derived-metrics/) and [grain](https://dosi.datus.ai/concepts/grain/) |
+| Modeling | Authors and maintains models from warehouse schemas and SQL history with `semantic_modeling` | Validates compatible models against its [semantic contract](https://dosi.datus.ai/semantics/) and reads a time field’s [stored grain](https://dosi.datus.ai/concepts/grain/) from the DATUS `time_granularity` extension | Defines how to represent datasets, relationships, and [metrics](https://dosi.datus.ai/derived-metrics/). Other Ossie consumers may ignore DATUS extensions. |
 | Querying | [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) turns a business question into a metric query | Plans the query, [compiles SQL](https://dosi.datus.ai/query/) and executes supported queries through a [connector](https://dosi.datus.ai/connectors/) | Specifies the definitions a query engine reads |
 | License | [Apache License 2.0](LICENSE) | [Elastic License 2.0](https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE) | Apache License 2.0 |
 

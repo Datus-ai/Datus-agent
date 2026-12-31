@@ -46,7 +46,7 @@ Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数
 | | Datus Agent | [DOSI](https://dosi.datus.ai/) | [Apache Ossie](https://ossie.apache.org/) |
 |---|---|---|---|
 | 角色 | 数据工程 Agent | 语义层引擎 | 语义模型交换规范 |
-| 建模 | 通过 `semantic_modeling`，根据数仓表结构和历史 SQL 编写、维护模型 | 按照[语义契约](https://dosi.datus.ai/semantics/)校验兼容模型 | 规定数据集、关系、[指标](https://dosi.datus.ai/derived-metrics/)和[粒度](https://dosi.datus.ai/concepts/grain/)的表达方式 |
+| 建模 | 通过 `semantic_modeling`，根据数仓表结构和历史 SQL 编写、维护模型 | 按照[语义契约](https://dosi.datus.ai/semantics/)校验兼容模型，从 DATUS 扩展字段 `time_granularity` 读取时间字段的[存储粒度](https://dosi.datus.ai/concepts/grain/) | 规定数据集、关系和[指标](https://dosi.datus.ai/derived-metrics/)的表达方式。其他使用 Ossie 模型的工具可以忽略 DATUS 扩展。 |
 | 查询 | [AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 将业务问题转为指标查询 | 规划查询、[编译 SQL](https://dosi.datus.ai/query/)，通过[连接器](https://dosi.datus.ai/connectors/)执行受支持的查询 | 规定查询引擎读取的语义定义 |
 | 许可证 | [Apache License 2.0](LICENSE) | [Elastic License 2.0](https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE) | Apache License 2.0 |
 
