@@ -48,7 +48,7 @@ The optional `/** @datus-title ... */` annotation at the top is used by the stan
 |---|---|---|
 | `react` | `^18.2.0` | `useState`, `useEffect`, `useRef`, `useMemo`, `useCallback`, `useContext`, `createContext`, plus the default `React` namespace |
 | `@datus/web-artifact` | runtime-provided | `useDatusArtifact`, `AnimateOnVisible` (see "Motion & animation"), `ChartCard` (see "Canonical component shape" + "Card props"), `BlockHandle` (see "Block handles for non-chart blocks"), `ChartEntryMore` (escape hatch — `ChartCard` already embeds it), `Skeleton`, `ErrorBlock` (see "Loading & error placeholders") |
-| `recharts` | `^3.8.1` | any named export (`AreaChart`, `LineChart`, `BarChart`, `RadarChart`, `PieChart`, `ResponsiveContainer`, `Tooltip`, `XAxis`, `YAxis`, `CartesianGrid`, `Area`, `Line`, `Bar`, `Radar`, `Pie`, `Cell`, etc.). **v3, not v2** — see the v3 notes below. |
+| `recharts` | `^3.11.3` | any named export (`AreaChart`, `LineChart`, `BarChart`, `RadarChart`, `PieChart`, `ResponsiveContainer`, `Tooltip`, `XAxis`, `YAxis`, `CartesianGrid`, `Area`, `Line`, `Bar`, `Radar`, `Pie`, `Cell`, etc.). **v3, not v2** — see the v3 notes below. |
 | `lucide-react` | `^0.563.0` | any icon component (`User`, `TrendingUp`, `Banknote`, `Globe`, `Landmark`, …). **Use these instead of emoji** — see the "Iconography & emoji" section below. |
 | `d3-format` | `^3.1.2` | `format` — build numeric / currency / percent / SI-prefix formatters |
 | `dayjs` | `^1.11.20` | default `dayjs` factory + `.format(pattern)` |
@@ -58,9 +58,10 @@ Do **not** import from: `react-dom`, `next/*`, `react-router*`, state-management
 
 Relative paths must stay under `render/` — `../../../escape` is rejected.
 
-### Recharts 3.8 rendering rules
+### Recharts 3.11 rendering rules
 
 - **Prevent recursive labels.** A series renders its `label` once per mark. Passing `label={<LabelList ... />}` or `label={<Label ... />}` can recursively render the same element and freeze the page. Put one `LabelList` inside the series. For a positive stack with a nonzero top segment, compute `total` per row and attach the list only to the top series. Keep the formatter and style when repairing an existing chart.
+- The same rule applies to `Treemap` and `Sankey` in Recharts 3.11. When supplying a custom `LabelList` child on `Treemap`, set `label={false}` to suppress duplicate default labels.
 - Use a custom SVG renderer for per-mark `content`. Never pass another `Label` or `LabelList` element as the `content` of either component. Fix any recursive labels reported by `validate_render` before delivery.
 
 ```jsx

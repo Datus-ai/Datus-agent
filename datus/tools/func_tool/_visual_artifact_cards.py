@@ -210,9 +210,9 @@ def parse_card_attributes(attrs: str) -> CardAttributes:
     return result
 
 
-# These series use LabelListFromLabelProp in Recharts 3.8.1. Axes and Pie
+# These series use LabelListFromLabelProp in Recharts 3.11.3. Axes and Pie
 # handle JSX labels differently and may legitimately take a Label element.
-_RECHARTS_SERIES = {"Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar"}
+_RECHARTS_SERIES = {"Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar", "Treemap", "Sankey"}
 _RECHARTS_LABELS = {"Label", "LabelList"}
 _RECHARTS_IMPORT = re.compile(r"""\bimport\s*(?:\{([^{}]*)\}|\*\s+as\s+([\w$]+))\s*from\s*['"]recharts['"]""")
 _JSX_COMPONENT = r"([\w$]+(?:\.[\w$]+)?)(?=[\s/>])"

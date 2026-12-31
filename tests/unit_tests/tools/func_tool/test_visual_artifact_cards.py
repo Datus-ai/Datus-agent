@@ -175,7 +175,9 @@ def test_system_prompt_kpi_example_finalizes_with_complete_content_sources(kind)
     assert {card["chart_id"] for card in result.registry()} == {b.id for b in blocks}
 
 
-@pytest.mark.parametrize("series", ["Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar"])
+@pytest.mark.parametrize(
+    "series", ["Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar", "Treemap", "Sankey"]
+)
 def test_recharts_labels_resolve_import_aliases_and_report_each_unsafe_use(series: str):
     result = scan(f"""import {{ {series} as Marks, LabelList as Totals, Label }} from "recharts";
         <Marks label={{<Totals dataKey="total" />}} />
