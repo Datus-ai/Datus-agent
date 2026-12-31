@@ -386,6 +386,22 @@ def test_large_parameters_and_nested_results_have_on_demand_references(history):
     }
 
 
+def test_history_page_reports_session_measurement_until_rewritten(history):
+    from datus.storage.session_state import ContextState
+
+    service, write = history
+    write("chat_usage", turn(1))
+    write("chat_usage", turn(2), user="bob")
+    manager = SessionManager(session_dir=service._session_dir, scope="alice")
+    manager.save_context_state("chat_usage", ContextState(164000, 20, 1, "example", 200000))
+
+    page = get_history_page(service, "chat_usage", "alice", 10, None)
+    assert (page.last_call_input_tokens, page.context_length, page.last_call_model) == (164000, 200000, "example")
+    assert get_history_page(service, "chat_usage", "bob", 10, None).last_call_input_tokens == 0
+    manager.save_context_state("chat_usage", ContextState())
+    assert get_history_page(service, "chat_usage", "alice", 10, None).last_call_input_tokens == 0
+
+
 def test_http_history_page_and_content_are_scoped_validated_and_uncached(history):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

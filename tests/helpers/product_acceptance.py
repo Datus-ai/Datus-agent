@@ -115,7 +115,7 @@ class ModelServer:
                         owner.requests.append(copy.deepcopy(request))
                         if not owner.replies:
                             raise AssertionError("Unexpected model request: script exhausted")
-                        reply = owner.replies.popleft()
+                        reply, prompt_tokens = owner.replies.popleft()
                     message = reply(request) if callable(reply) else reply
                     if isinstance(message, ModelError):
                         data = json.dumps(
@@ -139,7 +139,11 @@ class ModelServer:
                                 "finish_reason": "tool_calls" if message.get("tool_calls") else "stop",
                             }
                         ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": 10,
+                            "total_tokens": prompt_tokens + 10,
+                        },
                     }
                     if request.get("stream"):
                         self.send_response(200)
@@ -178,8 +182,8 @@ class ModelServer:
     def url(self):
         return f"http://127.0.0.1:{self.http.server_port}/v1"
 
-    def enqueue(self, *replies):
-        self.replies.extend(replies)
+    def enqueue(self, *replies, prompt_tokens: int = 100):
+        self.replies.extend((reply, prompt_tokens) for reply in replies)
 
     @contextmanager
     def running(self):

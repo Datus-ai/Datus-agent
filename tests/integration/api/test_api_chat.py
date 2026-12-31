@@ -250,6 +250,10 @@ class TestAPIChatN9:
         assert end_ev["data"]["session_id"] == sid
         assert end_ev["data"]["action_count"] > 0
 
+        page = (await chat_client.get("/api/v1/chat/history/page", params={"session_id": sid})).json()
+        assert page["data"]["last_call_input_tokens"] == end_ev["data"]["session_total_tokens"] > 0
+        assert page["data"]["context_length"] == end_ev["data"]["context_length"]
+
         # A generated name is optional, but must be durable before it is announced.
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
         row = next(s for s in body["data"]["sessions"] if s["session_id"] == sid)

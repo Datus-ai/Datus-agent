@@ -306,7 +306,9 @@ class SessionManager:
         """
         self.save_session_meta(session_id, SESSION_CONTEXT_USED_KEY, json.dumps(asdict(state)))
 
-    def load_context_state(self, session_id: str) -> Optional[ContextState]:
+    def load_context_state(
+        self, session_id: str, *, read_conn: sqlite3.Connection | None = None
+    ) -> Optional[ContextState]:
         """Read the durable measurement, or ``None`` when none was recorded.
 
         ``None`` and a recorded zero are different answers: the first lets the
@@ -314,7 +316,7 @@ class SessionManager:
         whose reading a rewrite has invalidated. A bare number, such as that
         zero, is an input reading without a known output.
         """
-        raw = self.load_session_meta(session_id, SESSION_CONTEXT_USED_KEY)
+        raw = self.load_session_meta(session_id, SESSION_CONTEXT_USED_KEY, read_conn=read_conn)
         if raw is None:
             return None
         try:
