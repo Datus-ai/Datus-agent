@@ -93,31 +93,8 @@ metrics: [{name: orders.legacy}]
         default_validate_document({"datasets": [{"name": "orders", "metrics": {}}]})
 
 
-def test_prepare_rejects_compose_rename_into_a_qualified_reference():
-    from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
-
-    result = prepare_metric_definitions(
-        """version: 0.3.0.dev0
-name: shop
-datasets:
-- name: orders
-  metrics: [{name: revenue, expression: {sql: "SUM(amount)"}}]
-metrics:
-- name: double
-  nonportable_extensions:
-  - vendor_name: DATUS
-    data: {derive: {type: compose, expr: "revenue * 2"}}
-""",
-        ["orders.revenue"],
-        rename_from="revenue",
-        rename_to="orders.revenue",
-    )
-    assert not result["valid"] and result["patches"] == []
-    assert "compose cannot reference dotted metric" in result["validation"]["issues"][0]["message"]
-
-
 @pytest.mark.parametrize("dataset,nested", [("sales", False), ("orders", False), ("sales", True)])
-def test_restore_legacy_dotted_metric_to_original_owner(tmp_path, dataset, nested):
+def test_restore_rejects_legacy_dotted_declarations_without_changing_the_owner(tmp_path, dataset, nested):
     from datus.tools.semantic_tools.dosi.authoring import DosiAuthoringError
     from datus.tools.semantic_tools.dosi.config import DosiConfig
     from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
@@ -144,5 +121,7 @@ def test_restore_legacy_dotted_metric_to_original_owner(tmp_path, dataset, neste
     with pytest.raises(DosiAuthoringError, match="unsupported dataset-scoped execution extensions"):
         runtime.restore_metric_source(invalid)
     assert yaml.safe_load(target.read_text()) == deleted
-    assert runtime.restore_metric_source(source).created
-    assert yaml.safe_load(target.read_text()) == model
+    # Dosi 0.2.5 rejects dotted names in declarations, including on restore.
+    with pytest.raises(DosiAuthoringError, match="invalid_name.*has a dot"):
+        runtime.restore_metric_source(source)
+    assert yaml.safe_load(target.read_text()) == deleted

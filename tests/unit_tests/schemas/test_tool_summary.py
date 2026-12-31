@@ -21,8 +21,8 @@ from typing import Any
 import pytest
 
 from datus.schemas.tool_summary import (
+    FS_TOOLS_NO_CLIP,
     SUMMARY_TEXT_MAX_CHARS,
-    SUMMARY_TOOLS_NO_CLIP,
     TOOL_SUMMARY_REGISTRY,
     ToolSummaryRegistry,
     detect_tool_failure,
@@ -178,9 +178,9 @@ class TestRegistryRouting:
     def test_empty_envelope_passes_through_to_formatter(self):
         # ``{"items": [], "total": 0}`` is *not* the same as a missing
         # payload — the formatter still has the noun, so we get a
-        # meaningful "0 metrics" rather than the generic sentinel.
-        out = TOOL_SUMMARY_REGISTRY.summarize_dict({"success": 1, "result": {"items": []}}, "list_metrics")
-        assert out == "0 metrics"
+        # meaningful "0 dashboards" rather than the generic sentinel.
+        out = TOOL_SUMMARY_REGISTRY.summarize_dict({"success": 1, "result": {"items": []}}, "list_dashboards")
+        assert out == "0 dashboards"
 
     def test_truly_empty_result_returns_sentinel(self):
         out = TOOL_SUMMARY_REGISTRY.summarize_dict({"success": 1, "result": {}}, "list_metrics")
@@ -209,15 +209,6 @@ class TestRegistryRouting:
     def test_summarize_content_plain_string(self):
         assert TOOL_SUMMARY_REGISTRY.summarize_content("just a note", "tool") == "just a note"
 
-    @pytest.mark.parametrize("tool", ["attribute_metrics", "attribute_dimensions"])
-    def test_summarize_content_bare_attribution_text(self, tool):
-        text = "status complete\n\nm by region | 2 → 3 | change +1\n- east | 1 → 1.8 | +0.8 (80.0%)"
-        expected = "complete · Δ +1 · east +0.8 (80.0%)"
-        wrapped = json.dumps({"success": 1, "result": text})
-        assert TOOL_SUMMARY_REGISTRY.summarize_content(wrapped, tool) == expected
-        assert TOOL_SUMMARY_REGISTRY.summarize_content(text, tool) == expected
-        assert TOOL_SUMMARY_REGISTRY.summarize_content(json.dumps(text), tool) == expected
-
     def test_summarize_content_empty_string(self):
         assert TOOL_SUMMARY_REGISTRY.summarize_content("", "tool") == "Empty result"
 
@@ -240,10 +231,6 @@ class TestRegistryRouting:
             "list_dashboards",
             "create_dashboard",
             "write_query",
-            # semantic
-            "list_metrics",
-            "query_metrics",
-            "validate_semantic",
             # gen / scheduler
             "submit_sql_job",
             "list_scheduler_jobs",
@@ -435,91 +422,17 @@ class TestBIFormatters:
         assert out == "+100→facts.sales"
 
 
-class TestSemanticFormatters:
-    def test_list_metrics_with_total_and_more(self):
-        out = _summarize(
-            "list_metrics",
-            {
-                "success": 1,
-                "result": {"items": [{"name": "revenue"}, {"name": "gmv"}], "total": 5, "has_more": True},
-            },
-        )
-        assert out == "2/5 metrics+"
-
-    def test_list_metrics_text_page(self):
-        page = "Sales:\n- revenue -- Net revenue\n- gmv\nmore: 2 of 5 metrics shown; call again with offset=2"
-        assert _summarize("list_metrics", {"success": 1, "result": page}) == "2 metrics+"
-        assert _summarize("list_metrics", {"success": 1, "result": "Sales:\n- revenue"}) == "1 metric"
-
-    def test_get_metric(self):
-        out = _summarize(
-            "get_metric",
-            {"success": 1, "result": {"name": "revenue", "dimensions": [{"name": "region"}]}},
-        )
-        assert out == "1 dimension"
-
-    def test_get_metric_without_resolvable_dimensions(self):
-        out = _summarize(
-            "get_metric",
-            {"success": 1, "result": {"name": "revenue", "dimensions_error": "planner unavailable"}},
-        )
-        assert out == "no dims"
-
-    def test_query_metrics_rows_and_cols(self):
-        out = _summarize(
-            "query_metrics",
-            {"success": 1, "result": "result_id: query_metrics:1\nrows: 12\n\na,b,c\n1,2,3"},
-        )
-        assert out == "12r × 3c"
-
-    def test_validate_semantic_valid(self):
-        out = _summarize("validate_semantic", {"success": 1, "result": {"valid": True, "issues": []}})
-        assert out == "valid"
-
-    def test_validate_semantic_invalid_with_issues(self):
-        out = _summarize(
-            "validate_semantic",
-            {"success": 1, "result": {"valid": False, "issues": [1, 2, 3]}},
-        )
-        assert out == "3 issues"
-
-    def test_attribute_metrics_names_the_input_with_the_largest_total(self):
-        text = "\n".join(
-            [
-                "status complete",
-                "",
-                "ratio | 144.239 → 145.32 | +1.08095 (100.0%)",
-                "  a | 1019954026 → 1024805507 | +0.68702 (63.6%)",
-                "  c | 707127542 → 705206136 | +0.393926 (36.4%)",
-                "    w | 373090522 → 365010650 | +0.552182 (51.1%)",
-                "    a | 1019954026 → 1024805507 | -0.331556 (-30.7%)",
-            ]
-        )
-        out = _summarize("attribute_metrics", {"success": 1, "result": text})
-        # ``a`` totals 0.355 over its two lines, less than ``w``.
-        assert out == "complete · Δ +1.08095 · w +0.552 (51.1%)"
-        assert len(out) > SUMMARY_TEXT_MAX_CHARS
-
-    def test_attribute_dimensions_names_the_largest_first_level_group(self):
-        text = "\n".join(
-            [
-                "status complete, accuracy mixed",
-                "",
-                "ratio by item.category > item.class | 144.238 → 145.314 | change +1.07549",
-                "- Home | 143.428 → 145.888 | +0.248937 (23.1%) | 16 below, none listed",
-                "- Children | 143.824 → 144.9 | +0.105782 (9.8%) | 4 below",
-                "  - infants | 142.752 → 147.015 | +0.301707 (28.0%)",
-                "  - 3 others | +0.00407507 (0.4%)",
-                "- 3 others | +0.9 (83.7%)",
-            ]
-        )
-        out = _summarize("attribute_dimensions", {"success": 1, "result": text})
-        assert out == "complete · Δ +1.07549 · Home +0.249 (23.1%)"
-
-    def test_attribution_without_effects_is_its_status_and_code(self):
-        text = "status unsupported\nissue error insufficient_state: counts distinct values"
-        out = _summarize("attribute_dimensions", {"success": 1, "result": text})
-        assert out == "unsupported · insufficient_state"
+class TestSemanticEngineTools:
+    @pytest.mark.parametrize(
+        "tool, text, expected",
+        [
+            ("query_metrics", "rows: 12\n\na,b,c\n1,2,3", "rows: 12"),
+            ("attribute_metrics", "status complete\n\nnet | 120 → 140 | +20 (100.0%)", "status complete"),
+            ("list_datasets", "sales:\n- orders", "sales:"),
+        ],
+    )
+    def test_the_first_line_of_the_engines_text(self, tool, text, expected):
+        assert _summarize(tool, {"success": 1, "result": text}) == expected
 
 
 class TestGenerationFormatters:
@@ -974,13 +887,6 @@ def test_failure_path_uniform(tool: str):
         ("describe_table", {"schema": [{"name": "id"}, {"name": "v"}]}, "2 cols"),
         ("list_tables", [{"name": "orders"}], "1 table"),
         ("list_databases", ["mydb"], "1 db"),
-        # Semantic fallbacks
-        ("validate_semantic", {"valid": False, "issues": []}, "invalid"),
-        # Records written before results became text
-        ("query_metrics", {"columns": ["a", "b"]}, "2 cols"),
-        ("query_metrics", {"data": {"original_rows": 7}}, "7 rows"),
-        ("query_metrics", {"columns": ["a", "b", "c"], "data": {"original_rows": 12}}, "12r × 3c"),
-        ("select_records", "result_id: select_records:1\nrows: 2\n\nid\n1\n2", "2r × 1c"),
         # Generation fallbacks
         ("check_semantic_object_exists", {"exists": True}, "object exists"),
         ("check_semantic_model_exists", {"exists": True}, "table exists"),
@@ -1085,10 +991,8 @@ _LENGTH_CONTRACT_SAMPLES: list[tuple[str, Any]] = [
     ("delete_dataset", {"dataset_id": "very_long_dataset_id"}),
     ("write_query", {"rows_written": 99999, "table_name": "schema.very_long_table"}),
     # semantic
-    ("list_metrics", {"items": [{"name": "m"} for _ in range(50)], "total": 9999, "has_more": True}),
-    ("get_metric", {"name": "m", "dimensions": [{"name": "d"} for _ in range(50)]}),
     ("query_metrics", "rows: 99999\n\n" + ",".join(["x"] * 50)),
-    ("validate_semantic", {"valid": False, "issues": list(range(999))}),
+    ("get_metric", "description: " + "x" * 50),
     ("search_metrics", [{}] * 99),
     ("search_reference_sql", [{}] * 99),
     ("search_semantic_objects", [{}] * 99),
@@ -1152,7 +1056,7 @@ _LENGTH_CONTRACT_SAMPLES: list[tuple[str, Any]] = [
 def test_summary_length_contract_under_20(tool: str, result: Any):
     """Every normally clipped tool summary must be at most 19 characters."""
     out = TOOL_SUMMARY_REGISTRY.summarize_dict({"success": 1, "result": result}, tool)
-    assert tool not in SUMMARY_TOOLS_NO_CLIP, "unclipped tools are not part of this contract"
+    assert tool not in FS_TOOLS_NO_CLIP, "unclipped tools are not part of this contract"
     assert len(out) <= SUMMARY_TEXT_MAX_CHARS, f"{tool}: {out!r} ({len(out)} chars)"
 
 

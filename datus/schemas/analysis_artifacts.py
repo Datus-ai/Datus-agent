@@ -86,14 +86,8 @@ class SubjectAssetRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: List[str] = Field(
-        ...,
-        min_length=1,
-        description=(
-            "Subject-tree path to the asset, e.g. ``['Commerce', 'Orders', "
-            "'Average_Order_Value']``. Each element must be non-empty. The "
-            "path is the same list every discovery tool already returns; "
-            "copy it verbatim instead of joining into a string."
-        ),
+        default_factory=list,
+        description="Subject path. Metrics without a directory use an empty list.",
     )
     name: str = Field(
         ...,
@@ -133,6 +127,12 @@ class SubjectRefs(BaseModel):
         default_factory=list,
         description="Reference-SQL entries the query borrows shape / patterns from.",
     )
+
+    @model_validator(mode="after")
+    def validate_reference_paths(self) -> SubjectRefs:
+        if any(not ref.path or any(not part.strip() for part in ref.path) for ref in self.reference_sql):
+            raise ValueError("reference_sql requires a non-empty path")
+        return self
 
 
 class QueryBrief(BaseModel):

@@ -23,7 +23,7 @@
    "code": "dimension_not_aligned",
    "severity": "error",
    "message": "in the baseline period the group `Home, (null)` comes back more than once: the metric's aggregates come from several datasets, and its query merges them on the group's values with `=`, which NULL does not match, so a group with a NULL value comes back once per dataset; the groups are not a partition of what the metric is computed from",
-   "suggested_action": "exclude the NULL values with `context_filter` (`field IS NOT NULL`)"
+   "suggested_action": "exclude the NULL values with `where` (`field IS NOT NULL`)"
   }
  ],
  "execution": {

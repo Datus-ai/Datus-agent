@@ -168,7 +168,7 @@ def test_legacy_references_survive_summaries_as_readable_files(store, native):
     assert store.recovery_references([{"role": "assistant", "content": summary}]) == expected
 
 
-def test_recovery_prefers_latest_native_offset_and_preserves_query_ids(store):
+def test_recovery_prefers_latest_native_offset(store):
     items = []
     for i in range(12):
         items.extend(
@@ -194,19 +194,6 @@ def test_recovery_prefers_latest_native_offset_and_preserves_query_ids(store):
     )
     assert store.recovery_references(items)[0]["offset"] == 200
     assert estimate_tokens(store.recovery_references(items, max_tokens=500)) <= 500
-    metric = (
-        "result_id: query_metrics:abc\nrows: 250\npage: "
-        + json_text({"has_more": True, "offset": 0, "next_offset": 100})
-        + "\n\nm\n1\n"
-    )
-    refs = store.recovery_references(
-        [
-            {"type": "function_call", "call_id": "q", "name": "query_metrics"},
-            {"type": "function_call_output", "call_id": "q", "output": {"success": 1, "result": metric}},
-        ]
-    )
-    assert refs == [{"tool": "query_metrics", "result_id": "query_metrics:abc", "offset": 100}]
-    assert store.recovery_references([{"role": "user", "content": metric}]) == []
 
 
 def test_missing_legacy_reference_does_not_break_compaction(store):

@@ -44,10 +44,9 @@ unavailable; it does not prove that no such knowledge exists elsewhere.
 ## Query Strategy
 
 {% if "query_metrics" in tools %}
-Prefer an existing metric whose definition, dimensions and filters match the
-question. Query known suitable metrics directly after inspecting their required
-definitions; avoid repeating discovery or recomputing successful metric results
-with raw SQL solely for confirmation.
+Prefer an existing metric whose definition matches the question, and take its
+values from `query_metrics`. Avoid repeating discovery or recomputing successful
+metric results with raw SQL solely for confirmation.
 {% endif %}
 {% if "execute_sql" in tools %}
 When no suitable metric exists, answer with read-only SQL using verified schema
@@ -72,8 +71,9 @@ A failed metric query is not proof that a metric is missing. Diagnose the actual
 error using available read-only tools. An access denial is never permission to
 try broader SQL, another datasource or an unrestricted agent.
 
-{% include "_metric_workflow.j2" %}
-{% include "_ask_metrics_query_rules.j2" %}
+{% include "_metric_skills.j2" %}
+
+{% include "_project_knowledge.j2" %}
 
 ## Scope and Evidence
 

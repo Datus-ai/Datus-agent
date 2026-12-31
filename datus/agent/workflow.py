@@ -86,9 +86,9 @@ class Workflow:
             SQLContext: The last SQL context
 
         Raises:
-            DatusException: If no SQL context is available
+            DatusException: If no SQL context is available, or the last answer was given in text
         """
-        if len(self.context.sql_contexts) > 0:
+        if len(self.context.sql_contexts) > self.context.outdated_sql_contexts:
             return self.context.sql_contexts[-1]
         raise DatusException(ErrorCode.NODE_NO_SQL_CONTEXT)
 

@@ -437,7 +437,7 @@ When the probe range does **not** disambiguate (e.g. all values are integers bet
 
 Treat each output as a polished deliverable — a small **branded analytics product** for dashboards, a **research-style document** for reports. Quality bar:
 
-- Prefer semantic `display_name` values for card titles, KPI names, table headers, axes and legends while keeping logical names in queries and actual result keys in chart `dataKey` bindings.
+- Prefer semantic display label values for card titles, KPI names, table headers, axes and legends while keeping logical names in queries and actual result keys in chart `dataKey` bindings.
 - **Cohesive palette** at the top of a shared module (`render/shared/colors.js` or inline in `app.jsx`) as a `COLORS` const (primary, secondary, accent, navy/heading, background, text, muted, positive, negative). Pick a palette that fits the domain.
 - **Map categorical dimensions to consistent colors** via dedicated constants (`REGION_COLORS`, `SEGMENT_COLORS`, `STATUS_COLORS`, …). Reuse the same color for the same category across every chart.
 - **Inline styles only** for layout and chrome — no Tailwind utility classes for layout, no external stylesheets. Use `style={{ ... }}` objects for everything visual.

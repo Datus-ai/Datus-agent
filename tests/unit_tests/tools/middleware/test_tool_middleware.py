@@ -457,6 +457,30 @@ def _semantic_group(metric_datasets):
 
 class TestApplyToolTransformers:
     @pytest.mark.asyncio
+    async def test_policy_catalog_follows_authorized_datasource(self):
+        seen = []
+        node = _make_node([_make_tool("query_metrics")])
+        provider = _semantic_group(lambda: {"sales": ["local"]})
+        provider.readable_datasources = lambda: ["A", "B", "broken"]
+
+        def route(source):
+            if source == "broken":
+                raise ValueError("unreadable")
+            return _semantic_group(lambda: {"sales": [source]})
+
+        provider._for_datasource = route
+        node.semantic_tools = provider
+
+        def transformer(name, args, context):
+            seen.append(context["metric_datasets"])
+            return args
+
+        apply_tool_transformers(node, {"query_metrics": [transformer]})
+        for args in ({}, {"datasource": "B"}, {"datasource": "private"}, {"datasource": "broken"}):
+            await node.tools[0].on_invoke_tool(None, json.dumps(args))
+        assert seen == [{"sales": ["local"]}, {"sales": ["B"]}, None, None]
+
+    @pytest.mark.asyncio
     async def test_wraps_matching_tool_by_name(self):
         record = []
         node = _make_node([_make_tool("execute_sql", record), _make_tool("read_file")])

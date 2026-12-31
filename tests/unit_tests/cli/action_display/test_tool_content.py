@@ -14,7 +14,6 @@ from datus.cli.action_display.tool_content import (
     ToolCallContent,
     ToolCallContentBuilder,
     _build_ask_user,
-    _build_attribution,
     _build_bash,
     _build_check_exists,
     _build_describe_table,
@@ -22,14 +21,12 @@ from datus.cli.action_display.tool_content import (
     _build_generate_sql_summary_id,
     _build_get_detail,
     _build_get_document,
-    _build_get_metric,
     _build_get_metrics,
     _build_get_reference_sql,
     _build_glob,
     _build_grep,
     _build_list_databases,
     _build_list_document_nav,
-    _build_list_metrics_semantic,
     _build_list_schemas,
     _build_list_subject_tree,
     _build_list_tables,
@@ -38,7 +35,6 @@ from datus.cli.action_display.tool_content import (
     _build_profile_semantic_model_evidence,
     _build_publish_metrics,
     _build_publish_semantic_model,
-    _build_query_metrics,
     _build_read_file,
     _build_read_query,
     _build_search_documents,
@@ -52,7 +48,6 @@ from datus.cli.action_display.tool_content import (
     _build_todo_read,
     _build_todo_update,
     _build_todo_write,
-    _build_validate_semantic,
     _build_web_fetch,
     _build_web_search,
     _build_write_file,
@@ -61,7 +56,6 @@ from datus.cli.action_display.tool_content import (
     _format_read_query_output_verbose,
     _format_result_only_markup,
     _format_value_markup,
-    _metric_page_from_text,
     calc_duration,
     extract_args,
     format_generic_preview,
@@ -1228,347 +1222,31 @@ class TestBuildSearchSemanticObjects:
 
 
 @pytest.mark.ci
-class TestBuildListMetricsSemantic:
-    def _envelope(self, items, **envelope):
-        payload = {"items": items, "total": None, "has_more": False, "extra": None}
-        payload.update(envelope)
-        return _make(
-            input_data={"function_name": "list_metrics"},
-            output_data={"raw_output": json.dumps({"success": 1, "result": payload})},
-        )
+class TestSemanticEngineTools:
+    """The engine's own text is what the reader sees, whichever tool it came from."""
 
-    def test_compact_counts_the_paginated_envelope(self):
-        """list_metrics answers with a FuncToolListResult, never a bare list.
+    ROWS = "rows: 2\n\nregion,revenue\neast,10\nwest,7"
 
-        Counting it as a list finds no items at all, so every call — however
-        many metrics it returned — reported zero.
-        """
-        a = self._envelope([{"name": f"m{i}"} for i in range(3)])
-        tc = _build_list_metrics_semantic(a, verbose=False)
-        assert tc.compact_result == "3 metrics"
-
-    def test_compact_reports_the_next_page(self):
-        a = self._envelope(
-            [{"name": f"m{i}"} for i in range(20)],
-            total=78,
-            has_more=True,
-            extra={"next_offset": 60},
-        )
-        tc = _build_list_metrics_semantic(a, verbose=False)
-        assert tc.compact_result == "20/78 metrics · more from 60"
-
-    def test_compact_distinguishes_an_empty_page(self):
-        tc = _build_list_metrics_semantic(self._envelope([]), verbose=False)
-        assert tc.compact_result == "no metrics"
-
-    def test_verbose_lists_every_metric_with_its_description(self):
-        """Verbose is the mode opened to see what came back, so it shows all of
-        it — a metric left out sends the reader to the raw JSON instead."""
-        items = [{"name": f"metric_{i}", "kind": "aggregate", "description": f"desc {i}"} for i in range(30)]
-        tc = _build_list_metrics_semantic(self._envelope(items), verbose=True)
-        rendered = "\n".join(tc.output_lines)
-        for i in range(30):
-            assert f"metric_{i}" in rendered
-            assert f"desc {i}" in rendered
-
-    def test_verbose_gives_a_composite_its_whole_formula(self):
-        """The formula is the decomposition — the reason to open verbose on a
-        scorecard — so the cell wraps it rather than clipping it."""
-        formula = "kp_store_fault * 0.15 + kp_store_issue * 0.1 + kp_top_issue * 0.2 + kp_over7d * 0.1"
-        items = [
-            {"name": "area_score", "kind": "expression", "derive_family": "compose", "derive_expr": formula},
-            {"name": "rank_it", "kind": "ratio", "derive_family": "window", "derive_base": "area_score"},
-        ]
-        tc = _build_list_metrics_semantic(self._envelope(items), verbose=True)
-        rendered = " ".join(" ".join(line.split()) for line in tc.output_lines)
-        assert "…" not in rendered
-        for term in formula.split(" + "):
-            assert term in rendered
-        assert "window of area_score" in rendered
-
-
-@pytest.mark.ci
-class TestBuildListMetricsText:
-    """list_metrics now answers with text; the envelope tests above are the
-    records written before it did."""
-
-    def _page(self, text):
-        return _make(
-            input_data={"function_name": "list_metrics"},
-            output_data={"raw_output": json.dumps({"success": 1, "result": text})},
-        )
-
-    def test_compact_counts_the_metric_lines(self):
-        from datus.tools.func_tool.semantic_tools import render_metric_list
-
-        page = render_metric_list(
-            [
-                {"name": "orders", "display_name": "Purchases", "description": "Order count", "path": ["Sales"]},
-                {"name": "revenue", "description": "Net revenue", "path": ["Sales"]},
-                {"name": "margin", "display_name": "Profit (net)", "path": ["Finance"]},
-            ],
-            total=3,
-            has_more=False,
-            next_offset=None,
-        )
-        assert _metric_page_from_text(page)["items"] == [{"name": "orders"}, {"name": "revenue"}, {"name": "margin"}]
-        rendered = "\n".join(_build_list_metrics_semantic(self._page(page), verbose=True).output_lines)
-        assert "- orders (Purchases) -- Order count" in rendered
-        assert "- margin (Profit (net))" in rendered
-        assert _build_list_metrics_semantic(self._page(page), verbose=False).compact_result == "3 metrics"
-
-    def test_compact_reports_the_next_page(self):
-        page = "Sales:\n" + "\n".join(f"- m{i}" for i in range(20))
-        page += "\nmore: 20 of 78 metrics shown; call again with offset=60"
-        tc = _build_list_metrics_semantic(self._page(page), verbose=False)
-        assert tc.compact_result == "20/78 metrics · more from 60"
-
-    def test_compact_distinguishes_an_empty_page(self):
-        assert _build_list_metrics_semantic(self._page("no metrics"), verbose=False).compact_result == "no metrics"
-
-    def test_verbose_shows_the_page_as_returned(self):
-        page = "Sales:\n- orders (Purchases) -- Order count"
-        rendered = "\n".join(_build_list_metrics_semantic(self._page(page), verbose=True).output_lines)
-        assert "Sales:" in rendered
-        assert "- orders (Purchases) -- Order count" in rendered
-
-
-@pytest.mark.ci
-class TestBuildGetMetric:
-    def test_compact_reads_the_metric_detail_shape(self):
-        """get_metric returns one metric's detail dict, never a bare list.
-
-        Reading ``result`` as the list of dimensions leaves the compact line
-        empty for every real response, which is what a caller actually sees.
-        """
-        a = _make(
-            input_data={"function_name": "get_metric"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"name": "revenue", "kind": "aggregate", '
-                '"dimensions": [{"name": "region"}, {"name": "channel"}]}}'
-            },
-        )
-        tc = _build_get_metric(a, verbose=False)
-        # The header already carries the metric name, and dimension names do not
-        # fit a one-line result — the counts are what differ between the parallel
-        # get_metric calls an agent fires.
-        assert tc.compact_result == "2 dims"
-
-    def test_compact_counts_the_required_dimensions(self):
-        """The one field that changes a query's meaning without failing it, so
-        it earns room on the compact line even when dimension names do not."""
-        a = _make(
-            input_data={"function_name": "get_metric"},
-            output_data={
-                "raw_output": json.dumps(
-                    {
-                        "success": 1,
-                        "result": {
-                            "name": "area_score",
-                            "dimensions": [{"name": f"d{i}"} for i in range(6)],
-                            "required_dimensions": ["cell.brand", "cell.area"],
-                        },
-                    }
-                )
-            },
-        )
-        tc = _build_get_metric(a, verbose=False)
-        assert tc.compact_result == "6 dims · 2 required"
-
-    def test_verbose_marks_a_required_dimension_over_its_recommendation(self):
-        """The two signals disagree on a scorecard: the adapter infers a market
-        code is a poor grouping choice while the metric cannot be computed
-        without it. Showing "not advised" would name the one dimension the
-        query is refused without."""
-        a = _make(
-            input_data={"function_name": "get_metric"},
-            output_data={
-                "raw_output": json.dumps(
-                    {
-                        "success": 1,
-                        "result": {
-                            "name": "area_score",
-                            "required_dimensions": ["cell.brand"],
-                            "dimensions": [
-                                {"name": "cell.brand", "recommended": False},
-                                {"name": "cell.month", "recommended": True, "recommendation_source": "inferred:time"},
-                            ],
-                        },
-                    }
-                )
-            },
-        )
-        tc = _build_get_metric(a, verbose=True)
-        rendered = [" ".join(line.split()) for line in tc.output_lines]
-        assert any(line.startswith("cell.brand required") for line in rendered)
-        assert not any("not advised" in line for line in rendered)
-
-    def test_compact_reports_unresolved_dimensions(self):
-        a = _make(
-            input_data={"function_name": "get_metric"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"name": "revenue", "dimensions_error": "planner down"}}'
-            },
-        )
-        tc = _build_get_metric(a, verbose=False)
-        assert tc.compact_result == "no dims"
-
-    def test_compact_stays_empty_without_a_result(self):
-        a = _make(
-            input_data={"function_name": "get_metric"},
-            output_data={"raw_output": '{"success": 0, "error": "Unknown metric"}'},
-        )
-        tc = _build_get_metric(a, verbose=False)
-        assert not tc.compact_result
-
-
-@pytest.mark.ci
-class TestBuildQueryMetrics:
     @staticmethod
-    def _action(text, verbose_args=None):
-        input_data = {"function_name": "query_metrics"}
-        if verbose_args is not None:
-            input_data["arguments"] = verbose_args
-        return _make(input_data=input_data, output_data={"raw_output": json.dumps({"success": 1, "result": text})})
-
-    def test_compact_reports_rows_and_columns(self):
-        tc = _build_query_metrics(self._action("result_id: query_metrics:1\nrows: 2\n\na\n1\n2"), verbose=False)
-        assert tc.compact_result == "2 rows × 1 col"
-
-    def test_compact_discloses_a_truncated_preview(self):
-        """The row count is what the query produced, not what came back.
-
-        A result trimmed from 32 rows to 21 read as a complete 32, so a caller
-        could total a column and be wrong with nothing having failed.
-        """
-        text = "\n".join(
-            ["result_id: query_metrics:1", "rows: 32", "", "m,d,v"]
-            + ["1,2,3"] * 10
-            + ["... 12 rows omitted"]
-            + ["1,2,3"] * 10
+    def _show(name, payload, verbose):
+        action = _make(
+            input_data={"function_name": name, "arguments": {"metrics": ["revenue"]}},
+            output_data={"raw_output": json.dumps(payload)},
         )
-        tc = _build_query_metrics(self._action(text), verbose=False)
-        assert tc.compact_result == "32 rows × 3 cols · preview 20"
+        return ToolCallContentBuilder().build(action, verbose=verbose)
 
-    def test_compact_of_a_dry_run_says_the_query_completed(self):
-        a = _make(
-            input_data={"function_name": "query_metrics"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"columns": ["sql"], "metadata": {"sql": "SELECT 1"}}}'
-            },
-        )
-        tc = _build_query_metrics(a, verbose=False)
-        assert tc.compact_result == "query completed"
-
-    def test_verbose_shows_the_report_lines_and_rows(self):
-        text = (
-            "result_id: query_metrics:1\nrows: 30\nwarning where_unread: where was not read; hint: move it\n\n"
-            "a,b\n1,2\n... 28 rows omitted\n3,4"
-        )
-        tc = _build_query_metrics(self._action(text, verbose_args={"metrics": ["revenue"]}), verbose=True)
-        rendered = "\n".join(tc.output_lines)
-        assert "30 rows × 2 cols · preview 2" in rendered
-        assert "warning where_unread: where was not read; hint: move it" in rendered
-        assert "result_id" not in rendered
-        assert "omitted" not in rendered
-        assert any("data" in line for line in tc.output_lines)
-
-
-@pytest.mark.ci
-class TestBuildValidateSemantic:
-    def test_compact_valid(self):
-        a = _make(
-            input_data={"function_name": "validate_semantic"},
-            output_data={"raw_output": '{"success": 1, "result": {"valid": true, "issues": []}}'},
-        )
-        tc = _build_validate_semantic(a, verbose=False)
-        assert tc.compact_result == "valid"
-
-    def test_compact_keeps_warnings_on_a_valid_model(self):
-        """A valid model still reports what it warned about.
-
-        A relationship whose target is not unique silently fans a join out, and
-        a bare "valid" drops exactly the finding a caller would have acted on.
-        """
-        a = _make(
-            input_data={"function_name": "validate_semantic"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"valid": true, "issues": '
-                '[{"severity": "warning", "message": "a"}, {"severity": "warning", "message": "b"}]}}'
-            },
-        )
-        tc = _build_validate_semantic(a, verbose=False)
-        assert tc.compact_result == "valid · 2 warnings"
-
-    def test_compact_invalid_counts_errors_not_every_issue(self):
-        """Warnings are not errors. Counting the whole issue list called a
-        model with one error and one warning "2 validation errors"."""
-        a = _make(
-            input_data={"function_name": "validate_semantic"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"valid": false, "issues": '
-                '[{"severity": "error", "message": "bad"}, {"severity": "warning", "message": "meh"}]}}'
-            },
-        )
-        tc = _build_validate_semantic(a, verbose=False)
-        assert tc.compact_result == "1 error"
-
-    def test_verbose_shows_each_issue_message(self):
-        a = _make(
-            input_data={"function_name": "validate_semantic"},
-            output_data={
-                "raw_output": '{"success": 1, "result": {"valid": true, "issues": '
-                '[{"severity": "warning", "message": "relationship_target_not_unique on kpi_cell"}]}}'
-            },
-        )
-        tc = _build_validate_semantic(a, verbose=True)
-        rendered = " ".join(" ".join(line.split()) for line in tc.output_lines)
-        assert "valid · 1 warning" in rendered
-        assert "relationship_target_not_unique on kpi_cell" in rendered
-
-
-def _attribution_action(name: str, result: dict) -> ActionHistory:
-    return _make(input_data={"function_name": name}, output_data={"raw_output": json.dumps(result)})
-
-
-_FORMULA_TREE = (
-    "status complete\n\nm = a / b | 2 \u2192 3 | +1 (100.0%)\n"
-    "  a | 2 \u2192 4 | +1.5 (150.0%)\n  b | 1 \u2192 1.3333 | -0.5 (-50.0%)"
-)
-_GROUP_TREE = (
-    "status complete\n\nm by region | 2 \u2192 3 | change +1\n"
-    "- east | 1 \u2192 1.8 | +0.8 (80.0%)\n- west | 1 \u2192 1.2 | +0.2 (20.0%)"
-)
-
-
-@pytest.mark.ci
-class TestBuildAttribution:
-    @pytest.mark.parametrize(
-        "name, text, compact",
-        [
-            ("attribute_metrics", _FORMULA_TREE, "complete · Δ +1 · a +1.5 (150.0%)"),
-            ("attribute_dimensions", _GROUP_TREE, "complete · Δ +1 · east +0.8 (80.0%)"),
-        ],
-    )
-    def test_compact_through_the_builder(self, name, text, compact):
-        tc = ToolCallContentBuilder().build(_attribution_action(name, {"success": 1, "result": text}), verbose=False)
-        assert tc.compact_result == compact
-        assert tc.status_mark == "\u2713"
-
-    def test_unsupported_is_an_answer(self):
-        text = "status unsupported\nissue error insufficient_state: counts distinct values"
-        a = _attribution_action("attribute_dimensions", {"success": 1, "result": text})
-        tc = ToolCallContentBuilder().build(a, verbose=False)
-        assert tc.status_mark == "\u2713"
-        assert tc.compact_result == "unsupported · insufficient_state"
+    @pytest.mark.parametrize("name", ["query_metrics", "select_records", "attribute_metrics"])
+    def test_an_answer_is_its_first_line_and_in_full_when_verbose(self, name):
+        answer = {"success": 1, "result": self.ROWS}
+        shown = self._show(name, answer, False)
+        assert (shown.compact_result, shown.status_mark) == ("rows: 2", "\u2713")
+        full = "\n".join(self._show(name, answer, True).output_lines)
+        assert "region,revenue" in full and "west,7" in full
 
     @pytest.mark.parametrize("verbose", [False, True])
-    def test_a_refused_request_is_marked_failed(self, verbose):
-        a = _attribution_action(
-            "attribute_dimensions", {"success": 0, "error": "dimensions_required: name the fields to split by"}
-        )
-        assert a.status == ActionStatus.SUCCESS
-        assert _build_attribution(a, verbose=verbose).status_mark == "\u2717"
+    def test_a_refused_call_is_marked_failed(self, verbose):
+        shown = self._show("query_metrics", {"success": 0, "error": "error unknown_metric\nno metric"}, verbose)
+        assert shown.status_mark == "\u2717"
 
 
 # ── Filesystem tools ──────────────────────────────────────────────
@@ -2188,12 +1866,6 @@ class TestAllToolsRegistered:
         "get_reference_sql",
         "search_semantic_objects",
         # Semantic
-        "list_metrics",
-        "get_metric",
-        "query_metrics",
-        "validate_semantic",
-        "attribute_metrics",
-        "attribute_dimensions",
         # Filesystem
         "edit_file",
         "write_file",
@@ -2658,76 +2330,21 @@ class TestBuilderReviewLine:
 
 
 @pytest.mark.ci
-class TestSemanticToolHeaders:
-    """The ``tool(...)`` header for the five semantic tools.
-
-    Without a registered formatter these fell to the generic fallback, which
-    takes the first two non-empty args — for ``list_metrics`` that is the paging
-    pair, the least informative thing the call carries — and quotes every value,
-    so a list of metrics rendered as its Python repr.
-    """
+class TestToolHeaders:
+    """The ``tool(...)`` header of a call."""
 
     def _header(self, function_name, arguments):
         a = _make(input_data={"function_name": function_name, "arguments": json.dumps(arguments)})
-        tc = ToolCallContentBuilder().build(a, verbose=False)
-        return tc.args_summary
+        return ToolCallContentBuilder().build(a, verbose=False).args_summary
 
-    def test_list_metrics_hides_the_default_page(self):
-        assert self._header("list_metrics", {"limit": 200, "offset": 0}) == ""
-
-    def test_list_metrics_shows_the_path_and_a_real_offset(self):
-        assert self._header("list_metrics", {"path": ["Finance", "Revenue"]}) == '"Finance/Revenue"'
-        assert self._header("list_metrics", {"limit": 20, "offset": 40}) == "offset: 40"
-
-    def test_get_metric_names_the_metric_positionally(self):
-        assert self._header("get_metric", {"name": "area_score"}) == '"area_score"'
-
-    def test_query_metrics_shows_what_was_measured_and_how_it_was_cut(self):
-        header = self._header(
-            "query_metrics",
-            {
-                "metrics": ["area_score"],
-                "dimensions": ["metric_time", "kpi_cell.merge_area_name", "kpi_cell.merge_brand_name"],
-                "time_granularity": "month",
-                "time_start": "2026-08-01",
-                "time_end": "2026-09-01",
-            },
-        )
-        # ``metric_time`` renders as the grain it was asked at, the dataset
-        # prefixes drop, and a whole calendar month collapses to the month.
-        assert header == '"area_score" by month × merge_area_name, merge_brand_name · 2026-08'
-
-    def test_query_metrics_keeps_a_window_that_is_not_a_whole_month(self):
-        header = self._header(
-            "query_metrics",
-            {"metrics": ["revenue"], "time_start": "2026-08-01", "time_end": "2026-08-15"},
-        )
-        assert header == '"revenue" · 2026-08-01→2026-08-15'
-
-    def test_query_metrics_counts_the_other_metrics(self):
-        header = self._header("query_metrics", {"metrics": ["a", "b", "c"], "dimensions": ["region"]})
-        assert header == '"a" +2 by region'
-
-    def test_validate_semantic_hides_the_default_scope(self):
-        assert self._header("validate_semantic", {"scope": "all"}) == ""
-        assert self._header("validate_semantic", {"scope": "semantic_model"}) == '"semantic_model"'
+    def test_without_a_formatter_the_first_arguments_are_shown(self):
+        header = self._header("query_metrics", {"metrics": ["net", "gross"], "group_by": ["orders.region"], "limit": 5})
+        assert header == 'metrics: "net, gross", group_by: "orders.region"'
 
     def test_a_formatter_showing_nothing_is_not_a_fallback(self):
-        """An empty header is a decision, not a failure to find one.
-
-        Treating "" as "no formatter matched" handed the line straight back to
-        the generic fallback the formatter exists to replace — which is how
-        ``list_metrics(limit: "200", offset: "0")`` survived having a formatter.
-        """
-        assert (
-            tool_specific_args_summary(
-                _make(input_data={"function_name": "list_metrics", "arguments": json.dumps({"limit": 200})})
-            )
-            == ""
-        )
-        assert (
-            tool_specific_args_summary(
-                _make(input_data={"function_name": "no_such_tool", "arguments": json.dumps({"a": 1})})
-            )
-            is None
-        )
+        """An empty header is a decision, not a failure to find one."""
+        arguments = {"platform": "snowflake"}
+        assert self._header("list_document_nav", arguments) == ""
+        for name, summary in (("list_document_nav", ""), ("no_such_tool", None)):
+            a = _make(input_data={"function_name": name, "arguments": json.dumps(arguments)})
+            assert tool_specific_args_summary(a) == summary

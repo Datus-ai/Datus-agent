@@ -1,10 +1,12 @@
 """Candidate authoring contracts against the native compiler, without a database."""
 
 import json
+from unittest.mock import patch
 
 import pytest
 import yaml
 
+from datus.tools.semantic_tools.dosi import editing
 from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
 
 
@@ -164,3 +166,16 @@ def test_exponential_expansion_is_rejected_before_native_compilation(monkeypatch
     assert result["valid"] is False
     assert result["patches"] == []
     assert "exceeds" in result["validation"]["issues"][0]["message"]
+
+
+def test_editor_preserves_direct_expressions():
+    doc = model()
+    doc["version"] = "0.3.0.dev0"
+    doc["datasets"][0]["metrics"] = [{"name": "total", "expression": {"sql": "SUM(amount)"}}]
+    expression = {"sql": "AGG(orders.total) * 2"}
+    doc["metrics"] = [{"name": "double_total", "expression": expression}]
+    with patch.object(editing, "dosi_validation_text_payload", wraps=editing.dosi_validation_text_payload) as validate:
+        result = prepare_metric_definitions(yaml.safe_dump(doc), ["double_total"])
+    assert result["valid"], result["validation"]
+    assert result["patches"] == []
+    assert yaml.safe_load(validate.call_args.args[0])["metrics"][0]["expression"] == expression

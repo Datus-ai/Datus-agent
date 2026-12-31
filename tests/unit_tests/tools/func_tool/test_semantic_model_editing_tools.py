@@ -17,7 +17,6 @@ from datus.tools.permission.permission_manager import PermissionManager
 from datus.tools.permission.profiles import get_profile
 from datus.tools.registry.contracts import ToolDefinitionError, clone_registered_tool, tool_definition
 from datus.tools.registry.tool_registry import ToolRegistry
-from datus.tools.semantic_tools.dosi.authoring import validate_dosi_document
 from datus.tools.semantic_tools.dosi.engine import datus_extension_version, load_binding
 from datus.tools.semantic_tools.metric_identity import metric_uid, prepare_metric_uids
 
@@ -283,111 +282,48 @@ def _derived_metric(name, **derive):
     }
 
 
-@pytest.fixture
-def materializing_binding():
+def _model_errors(model_text):
+    """What the engine's ``validate`` tool answers about ``model_text``."""
     binding = load_binding()
-    if not hasattr(binding, "materialize_derived_metric_expressions"):
-        pytest.skip("requires a dosi-engine wheel with derive materialization")
-    return binding
+    result = binding.Workspace(".no-models/*.yml").call_tool(
+        "validate", {"model_text": model_text}, context=binding.ToolContext(policy_required=False)
+    )
+    return result.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dialect", ["ANSI_SQL", "DUCKDB"])
 @pytest.mark.parametrize("bound_editor", [None, "0.2.0.dev0"], indirect=True, ids=["native", "legacy"])
-async def test_upsert_materializes_same_batch_filter_and_compose(bound_editor, materializing_binding, dialect):
-    editor, target, bind = bound_editor
-    document = yaml.safe_load(target.read_text())
-    if document["version"] == "0.3.0.dev0" and dialect == "ANSI_SQL":
-        document["metrics"].append({"name": "unrelated", "expression": _expression("COUNT(*)", "DUCKDB")})
-        target.write_text(yaml.safe_dump(document))
-        bind()
+async def test_upsert_writes_metrics_that_read_each_other_as_given(bound_editor):
+    editor, target, _ = bound_editor
     tool = next(tool for tool in editor.available_tools() if tool.name == "upsert_osi_metrics")
-    # List dependents first and introduce their base in this call.
-    doubled = _derived_metric("double_positive", type="compose", expr="positive * 2")
-    positive = _derived_metric("positive", type="filter", base="gross", where="orders.amount > 0")
-    args = json.dumps(
-        {
-            "path": str(target),
-            "metrics_json": [
-                doubled,
-                {**positive, "expression": None},
-                {"name": "gross", "expression": _expression("SUM(orders.amount)", dialect)},
-            ],
-        }
-    )
+    # The metric that reads the others comes first, and what it reads is new in this call.
+    incoming = [
+        {"name": "positive_share", "expression": {"sql": "AGG(positive) / AGG(gross)"}},
+        {"name": "positive", "expression": {"sql": "AGG(gross) FILTER (WHERE orders.amount > 0)"}},
+        {"name": "gross", "expression": {"sql": "SUM(orders.amount)"}},
+    ]
+    args = json.dumps({"path": str(target), "metrics_json": incoming})
     result = await tool.on_invoke_tool(None, args)
     assert result["success"] == 1, result["error"]
-    assert result["result"]["materialized_metrics"] == ["double_positive", "positive"]
+    assert result["result"]["created"] == [metric["name"] for metric in incoming]
     original = target.read_bytes()
-    validation = materializing_binding.validate(original.decode())
-    assert validation["valid"], validation
+    assert _model_errors(original.decode()) == "valid"
     persisted = yaml.safe_load(original)
     assert persisted["version"] == "0.3.0.dev0"
     metrics = {metric["name"]: metric for metric in persisted["metrics"]}
-    filtered_sql = "SUM(CASE WHEN orders.amount > 0 THEN orders.amount END)"
-    for name, expected_sql in {"positive": filtered_sql, "double_positive": f"{filtered_sql} * 2"}.items():
-        expression = metrics[name]["expression"]
-        expected = (
-            {"sql": expected_sql}
-            if dialect == "ANSI_SQL"
-            else {"nonportable_dialects": [{"dialect": dialect, "expression": expected_sql}]}
-        )
-        assert expression == expected
+    assert [metrics[metric["name"]]["expression"] for metric in incoming] == [m["expression"] for m in incoming]
 
     retry = await tool.on_invoke_tool(None, args)
     assert retry["success"] == 1, retry["error"]
-    assert retry["result"]["unchanged"] == ["double_positive", "positive", "gross"]
+    assert retry["result"]["unchanged"] == [metric["name"] for metric in incoming]
     assert target.read_bytes() == original
 
-    persisted_uids = {
-        name: metrics[name]["nonportable_extensions"][0]["data"]["uid"]
-        for name in ("double_positive", "positive", "gross")
-    }
-    assert set(prepare_metric_uids(persisted)) == metrics.keys() - persisted_uids.keys()
-    assert {name: metric_uid(metrics[name]) for name in persisted_uids} == persisted_uids
+    given = {metric["name"] for metric in incoming}
+    persisted_uids = {name: metric_uid(metrics[name]) for name in given}
+    assert "" not in persisted_uids.values()
+    assert set(prepare_metric_uids(persisted)) == metrics.keys() - given
+    assert {name: metric_uid(metrics[name]) for name in given} == persisted_uids
     assert len({metric_uid(metric) for metric in metrics.values()} - {""}) == len(metrics)
-    validate_dosi_document(persisted)
-
-
-@pytest.mark.parametrize("stage", ["window", "lod"])
-@pytest.mark.parametrize("bound_editor", ["0.2.0.dev0"], indirect=True)
-def test_upsert_requires_expression_for_derive_reading_indirect_stage(bound_editor, materializing_binding, stage):
-    editor, target, bind = bound_editor
-    document = yaml.safe_load(target.read_text())
-    if stage == "window":
-        staged = {
-            "name": "staged",
-            "expression": _expression("SUM(orders.amount)"),
-            "custom_extensions": _datus_extension(
-                window={"base": "revenue", "rank": {"function": "rank", "order": {"by": "value", "direction": "desc"}}}
-            ),
-        }
-        expected = "reads window staged"
-    else:
-        document["datasets"][0]["fields"].append(
-            {
-                "name": "fixed_amount",
-                "expression": _expression("SUM(orders.amount)"),
-                "custom_extensions": _datus_extension(lod={"expr": "fixed(revenue, orders.amount)"}),
-            }
-        )
-        staged = {"name": "staged", "expression": _expression("AVG(orders.fixed_amount)")}
-        expected = "reads lod orders.fixed_amount"
-    target.write_text(yaml.safe_dump(document))
-    bind()
-    original = target.read_bytes()
-    derived = _derived_metric("uses_stage", type="compose", expr="staged + revenue")
-    result = editor.upsert_osi_metrics(str(target), [staged, derived])
-    assert result.success == 0
-    assert result.result["written"] is False
-    assert "metric 'uses_stage'" in result.error
-    assert expected in result.error
-    assert "Supply expression explicitly" in result.error
-    assert target.read_bytes() == original
-
-    derived["expression"] = _expression(f"{staged['expression']['dialects'][0]['expression']} + SUM(orders.amount)")
-    explicit = editor.upsert_osi_metrics(str(target), [staged, derived])
-    assert explicit.success == 1, explicit.error
 
 
 @pytest.mark.parametrize("second_dialect", [False, True], ids=["first-dialect", "second-dialect"])
@@ -412,34 +348,6 @@ def test_upsert_rejects_an_explicit_derive_expression_conflict_atomically(bound_
     assert target.read_bytes() == original
 
 
-def test_upsert_names_stale_downstream_metric_and_accepts_batch_repair(bound_editor, materializing_binding):
-    editor, target, _ = bound_editor
-    dependent = _derived_metric("double_revenue", type="compose", expr="revenue * 2")
-    initial = editor.upsert_osi_metrics(
-        str(target), [{**dependent, "expression": _expression("SUM(orders.amount) * 2")}]
-    )
-    assert initial.success == 1, initial.error
-    original = target.read_bytes()
-    base = {"name": "revenue", "expression": _expression("SUM(orders.amount * 3)")}
-    new_dependent = _derived_metric("quadruple_revenue", type="compose", expr="double_revenue * 2")
-    for edits in ([base], [base, new_dependent]):
-        rejected = editor.upsert_osi_metrics(str(target), edits)
-        assert rejected.success == 0
-        assert rejected.result["written"] is False
-        assert "metric 'double_revenue'" in rejected.error
-        assert "derive_expression_mismatch" in rejected.error
-        assert "same upsert_osi_metrics batch with expression omitted" in rejected.error
-        assert "Supply expression explicitly" not in rejected.error
-        assert target.read_bytes() == original
-
-    repaired = editor.upsert_osi_metrics(str(target), [base, dependent, new_dependent])
-    assert repaired.success == 1, repaired.error
-    assert repaired.result["materialized_metrics"] == ["double_revenue", "quadruple_revenue"]
-    validation = materializing_binding.validate(target.read_text())
-    assert validation["valid"], validation
-    assert yaml.safe_load(target.read_text())["metrics"][1]["expression"] == {"sql": "SUM(orders.amount * 3) * 2"}
-
-
 def test_upsert_requires_expression_for_base_metrics(bound_editor):
     editor, target, _ = bound_editor
     original = target.read_bytes()
@@ -447,29 +355,6 @@ def test_upsert_requires_expression_for_base_metrics(bound_editor):
     assert rejected.success == 0
     assert rejected.result["written"] is False
     assert "expression" in rejected.error
-    assert target.read_bytes() == original
-
-
-def test_upsert_surfaces_materialization_target_diagnostic(bound_editor, materializing_binding):
-    editor, target, _ = bound_editor
-    original = target.read_bytes()
-    base = {"name": "revenue", "expression": _expression("SUM(orders.amount)", "GREENPLUM")}
-    dependent = _derived_metric("double_revenue", type="compose", expr="revenue * 2")
-    rejected = editor.upsert_osi_metrics(str(target), [base, dependent])
-    assert rejected.success == 0
-    assert "unsupported_materialization_dialect" in rejected.error
-    assert target.read_bytes() == original
-
-
-def test_upsert_reports_missing_engine_materialization_api(bound_editor, monkeypatch):
-    editor, target, _ = bound_editor
-    monkeypatch.delattr(load_binding(), "materialize_derived_metric_expressions", raising=False)
-    original = target.read_bytes()
-    metric = _derived_metric("double_revenue", type="compose", expr="revenue * 2")
-    result = editor.upsert_osi_metrics(str(target), [metric])
-    assert result.success == 0
-    assert "dosi-engine does not expose materialize_derived_metric_expressions" in result.error
-    assert "supply expression explicitly" in result.error
     assert target.read_bytes() == original
 
 

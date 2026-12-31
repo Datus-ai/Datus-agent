@@ -111,8 +111,8 @@ class DecisionAuthoringTools:
         On revision reuse read_decision's slug, models[0].path and fileDigest as base_digest. Supply an updated
         description for branch changes (required) and whenever the prior summary is stale. Keep the name unless explicitly asked to rename.
         Supply labels as {names: {identifier: display name}, rules: {"1": condition description},
-        parameters: {identifier: {label, comparison?, format?, unit?, advanced?}}}. Read the dosi-decision
-        guide for comparison codes, percentage units, branch IDs and parameter placeholders.
+        parameters: {identifier: {label, comparison?, format?, unit?, advanced?}}}. Read the decision-authoring
+        skill for comparison codes, percentage units, branch IDs and parameter placeholders.
         """
 
         def save():

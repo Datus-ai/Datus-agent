@@ -300,7 +300,7 @@ def _last_sql_context(workflow: Any) -> Any:
     """Return the most recent SQL context recorded on the workflow, if any."""
     context = getattr(workflow, "context", None)
     sql_contexts = getattr(context, "sql_contexts", None) or []
-    return sql_contexts[-1] if sql_contexts else None
+    return sql_contexts[-1] if len(sql_contexts) > getattr(context, "outdated_sql_contexts", 0) else None
 
 
 def _failed_node(workflow: Any) -> Any:

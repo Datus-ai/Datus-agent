@@ -17,17 +17,11 @@ from datus.storage.semantic_model.artifact_file import atomic_write_text, semant
 from datus.tools.func_tool.base import FuncToolResult, load_tool_json, tool_schema, trans_to_function_tool
 from datus.tools.func_tool.fs_path_policy import PathZone
 from datus.tools.registry.contracts import tool_contract
-from datus.tools.semantic_tools.dosi.authoring import (
-    materialize_derived_metric_expressions,
-    validate_derived_metric_dialects,
-)
 from datus.tools.semantic_tools.dosi.model import (
-    datus_payload,
     iter_metrics,
     load_document_source,
     validate_declarations,
 )
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import (
     ensure_metric_uid,
     validate_metric_uids,
@@ -164,7 +158,7 @@ class SemanticModelEditingTools:
         """Delete one existing flat OSI model YAML in the active datasource.
 
         Inline models in mappings cannot be deleted. References or an incomplete ontology/mapping
-        inventory block deletion. On success, call submit_semantic_delivery without validate_semantic.
+        inventory block deletion. On success, call submit_semantic_delivery without running validate.
 
         Args:
             path: Exact project-relative or absolute model YAML path.
@@ -654,14 +648,8 @@ class SemanticModelEditingTools:
         publish scope. The tool only owns the ``metrics`` collection, so
         datasets, fields, relationships, and model metadata remain unchanged.
         Metric UIDs are assigned by the host and preserved on updates.
-        Omit ``expression`` (or pass null) to generate it for a flattenable
-        ``filter`` or ``compose`` derive. Base metrics, windows, and derives
-        that depend on window or LOD semantics need explicit SQL. An explicit
-        expression must match the derive. Include dependencies first or in
-        the same batch. When an upstream edit makes a downstream expression
-        stale, include that metric in the batch and omit its expression if
-        it can be materialized. A rejected batch writes none of its members.
-        The result lists generated names in ``materialized_metrics``.
+        Provide the expression for each metric. Expressions are saved as supplied.
+        A rejected batch writes none of its members.
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
@@ -776,15 +764,11 @@ class SemanticModelEditingTools:
                     metric_indexes[name] = index
 
             candidate_metrics = existing_metrics.copy()
-            materialized_metrics: list[str] = []
             try:
                 for name, metric in incoming_by_name.items():
                     index = metric_indexes.get(name)
                     previous = existing_metrics[index] if index is not None else {}
                     ensure_metric_uid(metric, previous)
-                    if metric.get("expression") is None and "derive" in datus_payload(metric):
-                        metric.pop("expression", None)
-                        materialized_metrics.append(name)
                     if index is None:
                         candidate_metrics.append(metric)
                     else:
@@ -794,18 +778,6 @@ class SemanticModelEditingTools:
                 validate_metric_uids(model)
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
-
-            if materialized_metrics:
-                try:
-                    expressions = materialize_derived_metric_expressions(document, materialized_metrics)
-                except (SemanticCoreException, yaml.YAMLError, ValueError) as exc:
-                    return FuncToolResult(
-                        success=0,
-                        error=f"Invalid OSI metric update: {exc}\nNo metrics were written.",
-                        result={"written": False, "semantic_model_file": resolved.display},
-                    )
-                for name in materialized_metrics:
-                    incoming_by_name[name]["expression"] = expressions[name]
 
             created: List[str] = []
             updated: List[str] = []
@@ -823,8 +795,6 @@ class SemanticModelEditingTools:
 
             if created or updated:
                 validation_error = self.workspace.validate_document(document)
-                if not validation_error:
-                    validation_error = validate_derived_metric_dialects(document)
                 if not validation_error:
                     validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
@@ -862,7 +832,6 @@ class SemanticModelEditingTools:
                 "created": created,
                 "updated": updated,
                 "unchanged": unchanged,
-                "materialized_metrics": materialized_metrics,
             }
         )
 

@@ -46,7 +46,7 @@ def test_wildcard_tool_removal_is_detected_even_with_valid_catalog(monkeypatch, 
     tool = "db_tools.export_query"
     assert tool in baseline["gen_sql"]
     providers = validation._provider_tools
-    monkeypatch.setattr(validation, "_provider_tools", lambda kind: [name for name in providers(kind) if name != tool])
+    monkeypatch.setattr(validation, "_provider_tools", lambda: [name for name in providers() if name != tool])
     with pytest.raises(ValueError, match=re.escape(tool)):
         validation.validate_policy_contracts(baseline)
 
@@ -64,7 +64,7 @@ def future_reader(monkeypatch):
     monkeypatch.setitem(TOOL_CAPABILITIES, tool, ToolCapability("read"))
     providers = validation._provider_tools
     additions = [tool]
-    monkeypatch.setattr(validation, "_provider_tools", lambda kind: [*providers(kind), *additions])
+    monkeypatch.setattr(validation, "_provider_tools", lambda: [*providers(), *additions])
     return tool, additions
 
 

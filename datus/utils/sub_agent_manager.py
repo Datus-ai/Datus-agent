@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.agent_config_loader import ConfigurationManager
+from datus.configuration.agent_names import validate_agent_names
 from datus.prompts.prompt_manager import PromptManager
 from datus.schemas.agent_models import SubAgentConfig
 from datus.utils.loggings import get_logger
@@ -44,6 +45,8 @@ class SubAgentManager:
     def get_agent(self, agent_name: str) -> Optional[Dict[str, Any]]:
         agents = self.list_agents()
         config = agents.get(agent_name)
+        if config:
+            validate_agent_names(self._agent_config, {agent_name: config})
         return deepcopy(config) if config else None
 
     def save_agent(self, config: SubAgentConfig, previous_name: Optional[str] = None) -> Dict[str, Any]:
@@ -62,6 +65,7 @@ class SubAgentManager:
             previous_config = agents.get(previous_key)
 
         payload = config.as_payload(self._datasource)
+        validate_agent_names(self._agent_config, {config.system_prompt: payload})
         result: Dict[str, Any] = {
             "config_path": str(self.config_path),
             "prompt_path": None,

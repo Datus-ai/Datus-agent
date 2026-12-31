@@ -1974,14 +1974,18 @@ async def test_prepare_unchanged_dotted_metric_with_legacy_extensions(tmp_path, 
     response = await service.prepare_metric_definitions(
         PrepareMetricDefinitionsInput(semantic_model_file=selector, yaml=candidate, changed_metrics=["orders.total"])
     )
-    assert response.success and response.data.valid, response
+    # Preserve the declaration in place. Dosi 0.2.5 rejects a dotted name at model scope.
+    assert response.success and not response.data.valid, response
+    assert response.data.validation["issues"][0]["code"] == "invalid_name"
     previous = service._previous_osi_model(target)
     prepared = prepare_metric_definitions(candidate, ["orders.total"], previous=previous)
     assert previous == expected
-    assert prepared["valid"] is True, prepared["validation"]
+    assert prepared["valid"] is False, prepared["validation"]
+    assert prepared["validation"]["issues"][0]["code"] == "invalid_name"
     assert prepared["patches"] == []
     result = await service.validate_semantic_model(
         ValidateSemanticModelInput(semantic_model_file=selector, semantic_model_name="orders", yaml=candidate)
     )
-    assert result.success and result.data.valid, result
+    assert result.success and not result.data.valid, result
+    assert "orders.total" in str(result.data.invalid_message)
     assert target.read_text() == original

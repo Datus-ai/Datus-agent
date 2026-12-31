@@ -31,6 +31,7 @@ from datus.api.services.agent_service import (
     sanitize_agentic_node_name,
 )
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_ids
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
 
 ISO_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
@@ -182,7 +183,7 @@ class TestValidateToolsForAgentType:
         tools = [
             "db_tools.execute_sql",
             "date_parsing_tools.parse_temporal_expressions",
-            "semantic_tools.validate_semantic",
+            "semantic_tools.validate",
             "semantic_tools.*",
             "context_search_tools.search_reference_sql",
         ]
@@ -288,12 +289,7 @@ class TestConstants:
         entry = SUBAGENT_TOOL_REFERENCE["ask_metrics"]
         assert entry["default_tools"] == [
             "context_search_tools.search_metrics",
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS, metrics_only=True),
             "context_search_tools.list_subject_tree",
             "filesystem_tools.read_file",
             "filesystem_tools.glob",
@@ -318,16 +314,10 @@ class TestConstants:
         assert SUBAGENT_TOOL_REFERENCE["ask_metrics"]["default_tools"] == list(AskMetricsAgenticNode.DEFAULT_TOOLS)
 
     def test_tool_reference_chat_has_full_default_set(self):
-        """Chat's editor defaults include metric reads and cached rows, without authoring tools."""
+        """Chat's editor defaults include reads of the models, without authoring tools."""
         entry = SUBAGENT_TOOL_REFERENCE["chat"]
         assert entry["default_tools"] == [
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.get_query_metrics_result",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS),
             "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
@@ -358,13 +348,6 @@ class TestConstants:
     def test_valid_tool_methods_db_tools_has_methods(self):
         """db_tools category exposes core query methods."""
         assert "describe_table" in VALID_TOOL_METHODS["db_tools"]
-
-    @pytest.mark.parametrize("agent_type", list(SUBAGENT_TOOL_REFERENCE))
-    def test_cached_metric_reader_is_configurable_for_chat_and_analytics(self, agent_type):
-        reader = "semantic_tools.get_query_metrics_result"
-        expected = [] if agent_type in {"chat", "analytics_explorer", "analytics_builder"} else [reader]
-        assert _validate_tools([reader]) == []
-        assert _validate_tools_for_agent_type([reader], agent_type) == expected
 
     def test_valid_tool_methods_filesystem_tools_contains_read_file(self):
         """filesystem_tools contains read_file."""
@@ -535,7 +518,7 @@ class TestPerAgentTypeCategoryWhitelist:
                         else VALID_TOOL_METHODS[category]
                     )
                     if category == "semantic_tools" and agent_type == "chat":
-                        expected = expected | {"get_query_metrics_result", "list_existing_osi_semantic_models"}
+                        expected = expected | {"list_existing_osi_semantic_models"}
                     assert payload["tools"] == sorted(expected)
 
     def test_payload_no_longer_wraps_in_tools_key(self):
@@ -691,9 +674,9 @@ class TestParseTools:
 
     def test_string_entries_are_trimmed(self):
         """Surrounding whitespace is removed from each split entry."""
-        assert _parse_tools("  db_tools.*  ,\tcontext_search_tools.read_query \n") == [
+        assert _parse_tools("  db_tools.*  ,\tcontext_search_tools.search_metrics \n") == [
             "db_tools.*",
-            "context_search_tools.read_query",
+            "context_search_tools.search_metrics",
         ]
 
     def test_list_input_is_trimmed_and_passed_through(self):
@@ -830,7 +813,7 @@ class TestGetAgent:
         real_agent_config.agentic_nodes["string_tools_agent"] = {
             "type": "gen_sql",
             "description": "agent with string tools",
-            "tools": "db_tools.*,  context_search_tools.read_query  ",
+            "tools": "db_tools.*,  context_search_tools.search_metrics  ",
         }
 
         svc = AgentService()
@@ -838,7 +821,7 @@ class TestGetAgent:
         assert result.success is True
         assert result.data["agent"]["tools"] == [
             "db_tools.*",
-            "context_search_tools.read_query",
+            "context_search_tools.search_metrics",
         ]
 
     async def test_get_custom_agent_returns_explicit_created_at(self, real_agent_config):
@@ -1098,40 +1081,39 @@ class TestCreateAgent:
         # to the runtime.
         assert "description" not in entry
 
-    async def test_create_and_edit_agent_save_a_replaced_tool_as_its_successors(
-        self, real_agent_config, agent_yml_with_singleton
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"tools": ["semantic_tools.attribution_analyze"]},
+            {"skills": ["dosi-semantic-authoring"]},
+            {"permissions": {"rules": ["semantic_tools.validate_semantic"]}},
+            {
+                "permissions": {
+                    "rules": [{"tool": "semantic_tools", "pattern": "validate_semantic", "permission": "deny"}]
+                }
+            },
+        ],
+    )
+    async def test_rejects_unknown_references_before_writes_or_binding(
+        self, real_agent_config, agent_yml_with_singleton, monkeypatch, bad
     ):
-        """A client still sending ``semantic_tools.attribution_analyze`` is not rejected:
-        the name is validated and saved as the two tools that replaced it."""
-        import yaml
-
         from datus.api.models.agent_models import CreateAgentInput, EditAgentInput
 
-        def saved_tools(name):
-            raw = yaml.safe_load(agent_yml_with_singleton.read_text(encoding="utf-8"))
-            tools = raw["agent"]["agentic_nodes"][name]["tools"]
-            return [t.strip() for t in tools.split(",")] if isinstance(tools, str) else tools
-
+        before = agent_yml_with_singleton.read_bytes()
         svc = AgentService()
-        created = await svc.create_agent(
-            CreateAgentInput(name="legacy_attr", type="gen_sql", tools=["semantic_tools.attribution_analyze"]),
-            real_agent_config,
+        monkeypatch.setattr(svc, "_apply_channel_binding", lambda *args: pytest.fail("unexpected channel binding"))
+        created = await svc.create_agent(CreateAgentInput(name="broken", type="gen_sql", **bad), real_agent_config)
+        assert not created.success and created.errorCode == "INVALID_TOOLS"
+        real_agent_config.agentic_nodes.update(
+            broken={"type": "gen_sql", **bad}, good={"type": "gen_sql", "tools": "semantic_tools.describe_concept"}
         )
-        assert created.success is True, created.errorMessage
-        assert saved_tools("legacy_attr") == ["semantic_tools.attribute_metrics", "semantic_tools.attribute_dimensions"]
-
         edited = await svc.edit_agent(
-            EditAgentInput(
-                id="legacy_attr", tools=["semantic_tools.query_metrics", "semantic_tools.attribution_analyze"]
-            ),
-            real_agent_config,
+            EditAgentInput(id="broken", description="changed", channels={"channels": []}), real_agent_config
         )
-        assert edited.success is True, edited.errorMessage
-        assert saved_tools("legacy_attr") == [
-            "semantic_tools.query_metrics",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
-        ]
+        assert not edited.success and edited.errorCode == "INVALID_TOOLS"
+        assert not (await svc.get_agent("broken", real_agent_config)).success
+        assert (await svc.get_agent("good", real_agent_config)).data["agent"]["name"] == "good"
+        assert agent_yml_with_singleton.read_bytes() == before
 
     async def test_create_agent_invalid_tools_fails(self, real_agent_config, agent_yml_with_singleton):
         """create_agent rejects invalid tool patterns."""
@@ -1167,6 +1149,7 @@ class TestEditAgent:
         from datus.api.models.agent_models import EditAgentInput
 
         svc = AgentService()
+        real_agent_config.agentic_nodes["some_id"] = {"type": "gen_sql"}
         result = await svc.edit_agent(
             EditAgentInput(id="some_id", name="some_agent", tools=["bad_tools.bad"]),
             real_agent_config,

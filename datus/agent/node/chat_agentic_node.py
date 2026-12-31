@@ -32,6 +32,7 @@ from datus.tools.func_tool.lineage_tools import LineageTools
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetTools
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_names
 from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -61,16 +62,8 @@ class ChatAgenticNode(AgenticNode):
 
     DEFAULT_SUBAGENTS = "*"
     result_class = ChatNodeResult
-    DEFAULT_SEMANTIC_TOOLS = (
-        "list_metrics",
-        "get_metric",
-        "get_dataset",
-        "query_metrics",
-        "get_query_metrics_result",
-        "attribute_metrics",
-        "attribute_dimensions",
-    )
-
+    #: Groups of the engine's tools this agent is given.
+    SEMANTIC_TOOL_GROUPS: ClassVar[tuple[str, ...]] = DOSI_METRIC_GROUPS
     # Reserve these families even when a node's current configuration, model,
     # or datasource leaves their tools unmounted.
     _BUILTIN_TOOL_FAMILIES = frozenset(
@@ -315,6 +308,7 @@ class ChatAgenticNode(AgenticNode):
                 agent_config=self.agent_config,
                 sub_agent_name=self.get_node_name(),
                 runtime_db_context_provider=self._semantic_runtime_db_context,
+                tool_groups=self.SEMANTIC_TOOL_GROUPS,
                 initialize_runtime=False,
                 enforce_metric_scope=True,
             )
@@ -348,23 +342,17 @@ class ChatAgenticNode(AgenticNode):
                 self.agent_config, path_allowed=self._allows_semantic_inventory_path
             )
             available.append(trans_to_function_tool(inventory.list_existing_osi_semantic_models))
-        raw = self.node_config.get("tools")
-        if not raw:
-            if self.semantic_tools is not None:
-                available.extend(
-                    trans_to_function_tool(getattr(self.semantic_tools, name)) for name in self.DEFAULT_SEMANTIC_TOOLS
-                )
-            return available
+        raw = self.node_config.get("tools") or "semantic_tools.*"
         patterns = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else [raw]
         patterns = {str(pattern).strip() for pattern in patterns}
-        if self.semantic_tools is not None:
-            available.extend(self.semantic_tools.available_tools())
-            available.append(trans_to_function_tool(self.semantic_tools.get_query_metrics_result))
-        return [
+        available = [
             tool
             for tool in available
             if patterns & {"semantic_tools", "semantic_tools.*", f"semantic_tools.{tool.name}"}
         ]
+        if self.semantic_tools is not None:
+            available.extend(self.semantic_tools.selected_tools(patterns))
+        return available
 
     def _setup_reference_template_tools(self):
         """Setup reference-template tools without blocking DB/chat capabilities."""
@@ -506,6 +494,15 @@ class ChatAgenticNode(AgenticNode):
         self.tools.extend(tools)
         self._tool_transformers_applied = False
 
+    def _project_tools(self) -> List[Tool]:
+        selected = self._selected_tool_families()
+        tools: List[Tool] = []
+        if self._family_enabled(selected, "context_search_tools"):
+            tools.extend(self._available_context_search_tools())
+        if self._family_enabled(selected, "semantic_tools"):
+            tools.extend(self._available_semantic_tools())
+        return tools
+
     def _rebuild_tools(self):
         """Rebuild the tools list with current tool instances including skills.
 
@@ -524,15 +521,9 @@ class ChatAgenticNode(AgenticNode):
             return self._family_enabled(selected, family)
 
         self.tools = []
-        self._context_search_tool_names = set()
         if self.db_func_tool and enabled("db_tools"):
             self.tools.extend(self.db_func_tool.available_tools())
-        if self.context_search_tools and enabled("context_search_tools"):
-            context_tools = self._available_context_search_tools()
-            self._context_search_tool_names = {tool.name for tool in context_tools}
-            self.tools.extend(context_tools)
-        if enabled("semantic_tools"):
-            self.tools.extend(self._available_semantic_tools())
+        self._mount_project_tools()
         if self.reference_template_tools and enabled("reference_template_tools"):
             self.tools.extend(self.reference_template_tools.available_tools())
         if self.date_parsing_tools and enabled("date_parsing_tools"):
@@ -654,40 +645,6 @@ class ChatAgenticNode(AgenticNode):
             for tool in task_tools:
                 tool.description = description
 
-    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        super()._refresh_turn_tools(ctx)
-        candidates = (
-            self._available_context_search_tools()
-            if self._family_enabled(self._selected_tool_families(), "context_search_tools")
-            else []
-        )
-        available = {tool.name for tool in candidates}
-        removed = getattr(self, "_context_search_tool_names", set()) - available
-        mounted = self._visible_tool_names()
-        # Permission filtering can remove a tool without changing discovery.
-        # Compare against the actual list so restoring a grant remounts it.
-        added = [tool for tool in candidates if tool.name not in mounted]
-        self._context_search_tool_names = available
-        self._apply_turn_tool_changes(removed, added)
-
-    def _apply_turn_tool_changes(self, removed: set[str], added: list[Tool]) -> None:
-        """Update discovered tools without replacing wrappers on unchanged tools."""
-        if not removed and not added:
-            return
-        self.tools[:] = [tool for tool in self.tools if tool.name not in removed]
-        self._mount_missing_tools(added)
-        self._populate_tool_registry()
-        patterns = getattr(self, "proxy_tool_patterns", None)
-        if patterns:
-            from datus.tools.proxy.proxy_tool import apply_proxy_tools
-
-            apply_proxy_tools(
-                self,
-                patterns,
-                channel=getattr(self, "_proxy_tool_channel", None),
-                only_tool_names={tool.name for tool in added},
-            )
-
     def _resolve_system_prompt_template(self, prompt_version: Optional[str]) -> tuple[str, Optional[str]]:
         from datus.prompts.prompt_manager import get_prompt_manager
 
@@ -750,7 +707,7 @@ class ChatAgenticNode(AgenticNode):
             ),
             has_parsing_tools=self._tool_group_exposed(self.date_parsing_tools, exposed),
             has_platform_doc_tools=has_platform_doc_tools,
-            has_semantic_tools=any(tool.name in exposed for tool in self._available_semantic_tools()),
+            has_semantic_tools=bool(exposed & {"list_existing_osi_semantic_models", *dosi_tool_names()}),
             agent_config=self.agent_config,
             workspace_root=self._resolve_workspace_root(),
         )

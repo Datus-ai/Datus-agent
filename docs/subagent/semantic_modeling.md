@@ -30,30 +30,11 @@ The agent follows each requested calculation through the original SQL, including
 
 | Tool | What it checks |
 |------|----------------|
-| `validate_semantic` | Model structure, references and compilation; no business query execution. |
+| `validate` | Model structure, references and compilation; no business query execution. |
 | `query_metrics` | Actual metric queries when no numerical reference exists. |
-| `verify_semantic_outputs` | Executes one metric and one explicit reference SELECT, then compares their complete result keys and values. No separate metric query is needed first. |
+| `materialize_verify` | Compare results on supported connections. Use independent queries when SQL policy is required. |
 
-Source files may be anywhere the agent can read. Once a requested business output and its dependencies are ready, check it independently before building downstream scores or totals. Prefer the original SELECT or a direct query of confirmed stored results as the numerical reference.
-
-For each check, supply `metric`, `query`, executable `reference_sql`, `reference_column`, and `dimension_mapping` from reference result keys to metric query dimensions or result columns. Use `{}` for scalar results. The tool executes the metric alone, reads the full cached result, executes the reference through the existing read-only database path, and compares the specified keys and values. It does not add dimensions, infer grain, rewrite filters, reaggregate stored values or cache failed checks. Every invocation executes again. Time dimensions reported by the runtime, including physical time fields and `metric_time`, normalize ISO date representations, so `2026-08` and `2026-08-01` can match even without `time_granularity`. Without an explicit grain, dates are not truncated.
-
-```json
-{
-  "checks": [{
-    "name": "Revenue by market",
-    "metric": "revenue",
-    "query": {"dimensions": ["orders.market"]},
-    "reference_sql": "SELECT market, SUM(amount) AS revenue_value FROM orders GROUP BY market",
-    "reference_column": "revenue_value",
-    "dimension_mapping": {"market": "orders.market"}
-  }]
-}
-```
-
-Choose matching business grouping, population, time range and parameters in both queries. Keep input filters and post-window filters at the corresponding stages of the reference SQL. Extra reference columns and inner grouping keys do not require extra metric dimensions: adding them may change a ranking partition. Comparison establishes agreement for the supplied results; choosing the correct business reference remains part of modeling.
-
-The result's `business_validation` entries report `status` (`passed`, `failed`, or `unverified`), reasons and bounded difference examples. Missing/extra groups or unequal values fail. Query errors, missing columns, duplicate keys, empty/all-NULL results or unavailable full results are unverified. Comparisons are recorded against the queried metric's actual model file and revision. When a model is selected, a metric from a different model is rejected before querying. Model edits make previous comparisons stale; rerun the affected checks after editing. An empty list means no comparisons were recorded. Check each business output independently before necessary combined queries: another metric can supply groups that a sparse metric lacks. Datasets-only runs retain their dataset scope.
+Submit metric expressions directly. The editor validates the entire candidate and leaves the file unchanged on failure. Compare results at the same grain, time range and population. Record findings, differences and unchecked outputs in the delivery summary. Repeat affected checks after editing. Before publishing, the host verifies the file revision, compilation of changed metrics and the final file with assigned UIDs.
 
 ## Availability and supported databases
 
@@ -162,7 +143,7 @@ It edits exactly one semantic model per run. If no existing model fits, it creat
 
 The result reports `generated`, `skipped`, or `blocked`. A blocked result identifies a missing, ambiguous or invalid target model. Missing calculation evidence is reported for the affected outputs and does not by itself block independent work.
 
-Key declarations come only from source DDL: physical primary keys become `primary_key`, and unique constraints or whole-table unique indexes on plain columns become `unique_keys`, preserving composite-column order. Semantic modeling does not scan table data to discover or verify keys. Missing key evidence leaves the key and an ordinary `many_to_one` relationship requiring that target key undeclared; it does not prevent using a physical source. Supported `many_to_many` fact pairings follow the active DATUS contract, aggregate each fact separately, and do not assert target-row uniqueness. If a particular output still cannot be represented faithfully, its limitation is reported while independent physical datasets and metrics are retained. Moving a JOIN into SQL does not prove uniqueness. The final model still undergoes `validate_semantic` validation.
+Key declarations come only from source DDL: physical primary keys become `primary_key`, and unique constraints or whole-table unique indexes on plain columns become `unique_keys`, preserving composite-column order. Semantic modeling does not scan table data to discover or verify keys. Missing key evidence leaves the key and an ordinary `many_to_one` relationship requiring that target key undeclared; it does not prevent using a physical source. Supported `many_to_many` fact pairings follow the active DATUS contract, aggregate each fact separately, and do not assert target-row uniqueness. If a particular output still cannot be represented faithfully, its limitation is reported while independent physical datasets and metrics are retained. Moving a JOIN into SQL does not prove uniqueness. The final model still undergoes `validate` validation.
 
 The `write_semantic_model_plan_file` tool is available by default to write a review graph without changing the semantic model. Use it as directed by a planning workflow; ordinary authoring needs no plan file. Permission rules still apply. Its tool specification defines the plan object format, which differs from OSI model objects.
 

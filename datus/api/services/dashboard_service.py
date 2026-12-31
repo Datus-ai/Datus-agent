@@ -440,7 +440,8 @@ class DashboardService:
                     semantic_tools = SemanticTools(
                         agent_config=self.agent_config,
                         sub_agent_name="gen_visual_dashboard",
-                        semantic_model_path_provider=None if use_snapshot else (lambda: str(model_path)),
+                        enforce_metric_scope=True,
+                        semantic_model_path_provider=lambda: None if use_snapshot else str(model_path),
                         runtime_db_context_provider=lambda: query.execution_context or {"datasource": query.datasource},
                         policy_context_provider=lambda: (
                             policy_context
@@ -470,6 +471,7 @@ class DashboardService:
                                 else query
                             ),
                             runtime_config=semantic_tools.runtime_connection_config(),
+                            semantic_tools=semantic_tools,
                             db_tool=db_tool,
                             params=params,
                             policy_context=policy_context,

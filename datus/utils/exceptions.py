@@ -34,7 +34,10 @@ class ErrorCode(Enum):
 
     # Node execution errors
     NODE_EXECUTION_FAILED = ("200001", "Node execution failed")
-    NODE_NO_SQL_CONTEXT = ("200002", "No SQL context available. Please run a SQL generation node first.")
+    NODE_NO_SQL_CONTEXT = (
+        "200002",
+        "No SQL context available. Text answers from ask_metrics or ontology_analyst cannot supply rows. Run a SQL node or query the data directly.",
+    )
 
     # Model errors
     MODEL_REQUEST_FAILED = ("300001", "LLM request failed")

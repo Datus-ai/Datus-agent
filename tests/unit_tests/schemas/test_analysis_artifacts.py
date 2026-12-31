@@ -53,27 +53,22 @@ def _ref(path: list[str], name: str) -> SubjectAssetRef:
 
 
 class TestSubjectAssetRef:
-    """The ``(path, name)`` pair is the natural key for any subject-library
-    asset. Both fields are required and must be non-empty; ``path`` is
-    a list so callers can copy the same shape every discovery tool
-    already returns without joining/parsing strings."""
+    """Metric paths are optional. Reference SQL needs a subject directory."""
 
     def test_round_trip(self):
         ref = _ref(["Commerce", "Orders"], "average_gross_order_value")
         restored = SubjectAssetRef.model_validate(ref.model_dump())
         assert restored == ref
 
-    def test_empty_path_rejected(self):
-        with pytest.raises(ValidationError):
-            SubjectAssetRef.model_validate({"path": [], "name": "x"})
+    @pytest.mark.parametrize("item", [{"path": [], "name": "x"}, {"name": "x"}])
+    def test_only_metrics_can_have_no_directory(self, item):
+        assert SubjectRefs(metrics=[item]).metrics[0].path == []
+        with pytest.raises(ValidationError, match="reference_sql"):
+            SubjectRefs(reference_sql=[item])
 
     def test_empty_name_rejected(self):
         with pytest.raises(ValidationError):
             SubjectAssetRef.model_validate({"path": ["a"], "name": ""})
-
-    def test_missing_path_rejected(self):
-        with pytest.raises(ValidationError):
-            SubjectAssetRef.model_validate({"name": "x"})
 
     def test_missing_name_rejected(self):
         with pytest.raises(ValidationError):
@@ -418,7 +413,7 @@ class TestAnalysisSlugPattern:
 
     @pytest.mark.parametrize("good", ["a", "abc", "abc_123", "x_" * 32, "a" * 64])
     def test_accepts_good_slugs(self, good: str):
-        assert self._RE.fullmatch(good) is not None
+        assert self._RE.fullmatch(good).group() == good
 
     @pytest.mark.parametrize(
         "bad",

@@ -3,7 +3,7 @@
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ========== Catalog Models ==========
 
@@ -146,6 +146,13 @@ class EditMetricInput(BaseModel):
 class MetricPreviewInput(BaseModel):
     """Preview a saved metric by compiling it to SQL (dry-run)."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_filter(cls, values: Any) -> Any:
+        if isinstance(values, dict) and "context_filter" in values:
+            raise ValueError("context_filter is no longer supported. Use where for input predicates.")
+        return values
+
     datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Path to the saved metric; the leaf is the metric name")
     catalog: Optional[str] = Field(None, description="Current catalog context")
@@ -156,13 +163,6 @@ class MetricPreviewInput(BaseModel):
     time_end: Optional[str] = Field(None, description="Optional end time (ISO or relative, e.g. 'now')")
     time_granularity: Optional[str] = Field(None, description="Optional grain: day/week/month/quarter/year")
     where: Optional[str] = Field(None, description="Optional SQL WHERE clause (without the WHERE keyword)")
-    context_filter: Optional[str] = Field(
-        None,
-        description=(
-            "Optional SQL filter that always applies before aggregation, scoping the population "
-            "a window metric ranks or counts"
-        ),
-    )
     limit: Optional[int] = Field(None, description="Optional row limit")
     order_by: Optional[List[str]] = Field(None, description="Optional order-by columns; prefix '-' for descending")
 

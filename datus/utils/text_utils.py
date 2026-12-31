@@ -33,6 +33,17 @@ def redact_uri(uri: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+_URI = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://\S+")
+_SECRET = re.compile(
+    r"""(?i)(\w*(?:password|passwd|pwd|secret|token|api_?key)\w*['"]?\s*[=:]\s*)('[^']*'|"[^"]*"|[^\s,;)}]+)"""
+)
+
+
+def redact_connections(text: str) -> str:
+    """Take connection strings and passwords out of a message that may quote them."""
+    return _SECRET.sub(r"\1***", _URI.sub("[connection]", text))
+
+
 def strip_litellm_placeholder(text: str) -> str:
     """Return empty string if text is only the LiteLLM sanitizer placeholder."""
     if not text or not isinstance(text, str):

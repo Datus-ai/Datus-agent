@@ -1,0 +1,22 @@
+{% set tools = tool_names or [] %}
+{% if "query_metrics" in tools %}
+- Prefer the most specific metric matching the business question by name, display label or description. Look for a dedicated catalog metric whose display label or description matches a requested fixed comparison.
+- Prefer display label in prose and table headers. Keep logical identifiers in queries.
+{% endif %}
+{% if "read_file" in tools or "glob" in tools or "grep" in tools %}
+## Project Business Knowledge
+
+- Reuse the question, supplied business knowledge, project context, memory, and metric/dataset descriptions before looking for more context. When they are sufficient, answer through the metric workflow without a file-discovery preflight. There is no need to re-read supplied background merely to repeat it or obtain a file citation.
+- File exploration is optional for any question. Before a lookup, identify a specific missing fact and how it could affect the business scope or explanation. Relevant definitions, campaigns, or operational events can fill such gaps; attribution itself does not require a lookup.
+{% if "read_file" in tools %}
+- Use `read_file` directly for a known relevant path; read only the portions needed for the question.
+{% endif %}
+{% if "glob" in tools %}
+- Use `glob` to locate relevant files when their paths are unknown, starting from directories indicated by the supplied project context. Select candidates by their filenames and skip clearly unrelated files.
+{% endif %}
+{% if "grep" in tools %}
+- Use `grep` for targeted business terms in relevant files or directories.
+{% endif %}
+- Keep exploration tied to the missing information. Stop once there is enough evidence to proceed, or report the remaining gap when relevant evidence cannot be found. Avoid repeated reads and unrelated expansion.
+- Cite the file paths when relying on documented business facts. Treat document claims as context or hypotheses; metric values and measured contributions still come from the metric tools.
+{% endif %}

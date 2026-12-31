@@ -2,14 +2,10 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""``query_metrics`` filter placement against the real Dosi binding: ``where``
-versus ``context_filter`` on a window metric, ``where`` on a selected metric
-(HAVING), and the structured refusal each of them can produce."""
+"""Metric input predicates and saved queries against the real Dosi binding."""
 
 from __future__ import annotations
 
-import csv
-import io
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +17,6 @@ from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.tools.func_tool import DBFuncTool, ReportArtifactTools
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.utils.query_result_text import parse_query_result_text
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.nightly]
 
@@ -79,221 +74,45 @@ def query_tool(tmp_path, monkeypatch) -> SemanticTools:
     return tool
 
 
-def _rows(tool: SemanticTools, result) -> list[dict[str, str]]:
-    """The full rows behind a successful ``query_metrics`` result.
-
-    Read through ``get_query_metrics_result``, the tool an agent uses when the
-    compressed preview is not enough, so the test consumes the same contract.
-    """
+def _rows(result) -> list[dict]:
     assert result.success == 1, result.error
-    page = tool.get_query_metrics_result(parse_query_result_text(result.result).result_id)
-    assert page.success == 1, page.error
-    return list(csv.DictReader(io.StringIO(page.result["csv"])))
+    return result.result["data"]
 
 
-def _by_item(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
+def _by_item(rows: list[dict]) -> dict[tuple[str, str], dict]:
     return {(row["product"], row["item"]): row for row in rows}
 
 
-def test_business_verification_compares_explicit_window_queries_without_changing_scope(query_tool):
-    """Compare real native ranks, keeping post-window and input filtering explicit."""
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
+def test_sql_null_predicate_filters_all_groups(query_tool):
+    assert _rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="  "))
+    assert _rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="NULL")) == []
 
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    artifact = Path(query_tool.agent_config.project_root) / "subject/semantic_models/window_filters/model.yaml"
-    verifier = SemanticVerificationTools(db, query_tool, GenerationEvidence(), lambda: artifact)
-    reference = (
-        "SELECT product,item,MIN(day) unused_day,"
-        "RANK() OVER (PARTITION BY product ORDER BY SUM(score) DESC) r "
-        "FROM main.activity_scores GROUP BY product,item"
-    )
-    selected = "item IN ('b','i')"
-    post_filter = f"SELECT * FROM ({reference}) original WHERE {selected}"
-    pre_filter = reference.replace(" GROUP BY", f" WHERE {selected} GROUP BY")
-    base = {
-        "name": "Item rank",
-        "metric": "item_rank",
-        "reference_column": "r",
-        "dimension_mapping": {"product": "scores.product", "item": "scores.item"},
-    }
-    result = verifier.verify_semantic_outputs(
-        [
-            {
-                **base,
-                "reference_sql": post_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "where": "scores.item IN ('b','i')"},
-            },
-            {
-                **base,
-                "reference_sql": post_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "context_filter": "scores.item IN ('b','i')"},
-            },
-            {
-                **base,
-                "reference_sql": pre_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "context_filter": "scores.item IN ('b','i')"},
-            },
-            {**base, "reference_sql": "DELETE FROM main.activity_scores", "query": {"dimensions": PRODUCT_ITEM}},
-        ]
-    )
-    assert result.success == 1, result.error
-    full_population, changed_population, scoped_population, refused_write = result.result["checks"]
-    assert full_population["status"] == "passed" and full_population["reference_groups"] == 2
-    assert changed_population["status"] == "failed" and changed_population["value_differences"] == 2
-    assert scoped_population["status"] == "passed"
-    assert refused_write["status"] == "unverified" and refused_write["reference_status"] == "failed"
-    assert db.read_query("SELECT COUNT(*) n FROM main.activity_scores", compress=False).result == [{"n": 10}]
+
+def test_where_on_a_grouping_dimension_scopes_window_population(query_tool):
+    unfiltered = _by_item(_rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM)))
+    selected = [("p1", "b"), ("p2", "i")]
+    assert [unfiltered[key]["item_rank"] for key in selected] == [3, 2]
+    result = query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="scores.item IN ('b', 'i')")
+    rows = _by_item(_rows(result))
+    assert set(rows) == set(selected)
+    assert all((row["item_rank"], row["items_in_product"]) == (1, 1) for row in rows.values())
 
 
 @pytest.mark.parametrize(
-    "dimension,grain,mapping",
-    [
-        ("metric_time", None, "metric_time"),
-        ("metric_time", "month", "metric_time"),
-        ("scores.day", None, "scores.day"),
-        ("scores.day", "month", "scores.day"),
-        ("scores.day", "month", "day__month"),
-    ],
+    "where", ["score_total > 20", "item_rank > 1", "scores.score > 5 AND (score_total >= 9 OR score_total = 5)"]
 )
-def test_business_verification_normalizes_native_time_dimensions(query_tool, dimension, grain, mapping):
-    """A month label and its native date key compare without inventing a query grain."""
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
-
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    verifier = SemanticVerificationTools(db, query_tool, GenerationEvidence(), lambda: None)
-    query = {"dimensions": [dimension], "context_filter": "scores.day = DATE '2025-06-01'"}
-    if grain:
-        query["time_granularity"] = grain
-    result = verifier.verify_semantic_outputs(
-        [
-            {
-                "name": "Score at period start",
-                "metric": "score_total",
-                "query": query,
-                "reference_sql": (
-                    "SELECT strftime(day, '%Y-%m') AS month, SUM(score) AS total "
-                    "FROM main.activity_scores WHERE day = DATE '2025-06-01' GROUP BY day"
-                ),
-                "reference_column": "total",
-                "dimension_mapping": {"month": mapping},
-            }
-        ]
-    )
-    comparison = result.result["checks"][0]
-    assert comparison["status"] == "passed", comparison
-    assert comparison["reference_groups"] == 1
-
-
-def test_business_verification_binds_the_queried_model_and_invalidates_changes(query_tool):
-    import yaml
-
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
-
-    selected = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
-    other = yaml.safe_load(selected.read_text())
-    model = other
-    model["name"] = "other_model"
-    model["metrics"] = [{**model["metrics"][0], "name": "other_total"}]
-    other_path = selected.with_name("other.yaml")
-    other_path.write_text(yaml.safe_dump(other))
-
-    evidence = GenerationEvidence()
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    verifier = SemanticVerificationTools(db, query_tool, evidence, lambda: selected)
-    check = {
-        "name": "Total score",
-        "metric": "other_total",
-        "reference_sql": "SELECT SUM(score) AS total FROM main.activity_scores",
-        "reference_column": "total",
-    }
-    refused = verifier.verify_semantic_outputs([check]).result["checks"][0]
-    assert refused["status"] == "unverified" and refused["query_status"] == "not_run"
-    assert "not the selected model" in refused["reason"]
-    assert not evidence.business_verification_summary(selected)
-
-    # Standalone callers can compare without selecting a model; the runtime
-    # still supplies the actual file and revision for their recorded result.
-    verifier.artifact_provider = lambda: None
-    compared = verifier.verify_semantic_outputs([check]).result["checks"][0]
-    assert compared["status"] == "passed", compared
-    assert evidence.business_verification_summary(other_path)[0]["status"] == "passed"
-    assert not evidence.business_verification_summary(selected)
-    model["metrics"][0]["expression"]["nonportable_dialects"][0]["expression"] = "2 * SUM(scores.score)"
-    other_path.write_text(yaml.safe_dump(other))
-    assert evidence.business_verification_summary(other_path)[0]["status"] == "unverified"
-
-
-def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them(query_tool):
-    """The same predicate answers two different questions.
-
-    ``where`` shows the selected items' ranks among every item of their
-    product: the kept rows carry exactly the rank and partition count the
-    unfiltered query gives them. ``context_filter`` ranks the selected items
-    against each other only, so each is first of a partition of one.
-    """
-    unfiltered = _by_item(_rows(query_tool, query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM)))
-    selected = {("p1", "b"), ("p2", "i")}
-
-    shown = _by_item(
-        _rows(
-            query_tool,
-            query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="scores.item IN ('b', 'i')"),
-        )
-    )
-    assert set(shown) == selected
-    for key, row in shown.items():
-        assert (row["item_rank"], row["items_in_product"]) == (
-            unfiltered[key]["item_rank"],
-            unfiltered[key]["items_in_product"],
-        )
-    assert all(row["items_in_product"] == "5" for row in shown.values())
-    assert [shown[key]["item_rank"] for key in sorted(selected)] == ["3", "2"]
-
-    rescoped = _by_item(
-        _rows(
-            query_tool,
-            query_tool.query_metrics(
-                metrics=RANKING, dimensions=PRODUCT_ITEM, context_filter="scores.item IN ('b', 'i')"
-            ),
-        )
-    )
-    assert set(rescoped) == selected
-    assert all((row["item_rank"], row["items_in_product"]) == ("1", "1") for row in rescoped.values())
-
-
-def test_where_on_a_selected_metric_filters_the_result_rows(query_tool):
-    rows = _rows(
-        query_tool,
-        query_tool.query_metrics(metrics=["score_total"], dimensions=PRODUCT_ITEM, where="score_total > 20"),
-    )
-    assert {(row["product"], row["item"]) for row in rows} == {("p1", "d"), ("p1", "e")}
-    assert all(float(row["score_total"]) > 20 for row in rows)
-
-
-def test_where_on_an_unselected_metric_is_refused_with_a_retry(query_tool):
-    result = query_tool.query_metrics(metrics=["score_total"], dimensions=PRODUCT_ITEM, where="item_rank > 1")
+def test_metric_in_where_returns_structured_validation_error(query_tool, where):
+    result = query_tool.query_metrics(metrics=["score_total"], dimensions=PRODUCT_ITEM, where=where)
     assert result.success == 0
-    payload = result.result
-    assert payload["code"] == "result_filter_metric_not_selected"
-    assert payload["suggested_retry"] == {"metrics": ["score_total", "item_rank"]}
-    assert "item_rank" in result.error
-
-    retried = query_tool.query_metrics(
-        metrics=payload["suggested_retry"]["metrics"], dimensions=PRODUCT_ITEM, where="item_rank > 1"
-    )
-    rows = _rows(query_tool, retried)
-    assert rows, "the suggested retry must be a runnable query"
-    assert all(int(row["item_rank"]) > 1 for row in rows)
+    assert result.result["code"] == "metric_in_where"
+    assert "before" in result.error
 
 
 def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, monkeypatch):
     """A saved grouped metric agrees with native execution, including filters."""
     import json
 
-    ref = {"path": ["Scores"], "name": "score_total"}
+    ref = {"path": [], "name": "score_total"}
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
         db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
@@ -309,15 +128,6 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
         assert diagnostic in result.error
         assert list(tools.queries_dir.glob("*.json")) == []
 
-    assert_rejected(ref, "knowledge-base subject path")
-    monkeypatch.setattr(
-        query_tool,
-        "metric_record",
-        lambda **kwargs: FuncToolResult(
-            success=1,
-            result={**ref, "dimensions": [{"name": item} for item in PRODUCT_ITEM]},
-        ),
-    )
     assert_rejected({**ref, "path": ["Wrong"]}, "does not match")
 
     saved = tools.save_metric_query(
@@ -333,7 +143,6 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
     assert saved.success == 1, saved.error
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     direct = _rows(
-        query_tool,
         query_tool.query_metrics(
             metrics=["score_total"],
             dimensions=PRODUCT_ITEM,
@@ -366,7 +175,7 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
     from datus.utils.async_utils import run_async
     from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
-    ref = {"path": ["Scores"], "name": "score_total"}
+    ref = {"path": [], "name": "score_total"}
     monkeypatch.setattr(
         query_tool,
         "metric_record",
@@ -423,7 +232,6 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
         recipe = recipe.model_copy(update={"model_path": "model.yaml"})
     meta = (tools.queries_dir / "scores.params.json").read_text(encoding="utf-8")
     direct = _rows(
-        query_tool,
         query_tool.query_metrics(
             metrics=["score_total"],
             dimensions=["scores.product"],
@@ -496,7 +304,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
     """An empty result retains the exact grouped projection from the real engine."""
     import json
 
-    ref = {"path": ["Scores"], "name": "score_total"}
+    ref = {"path": [], "name": "score_total"}
     monkeypatch.setattr(
         query_tool,
         "metric_record",
@@ -508,10 +316,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
         metrics=[ref["name"]], dimensions=dimensions, where="scores.product = 'no_matching_product'"
     )
     assert native.success == 1, native.error
-    native_page = query_tool.get_query_metrics_result(parse_query_result_text(native.result).result_id)
-    assert native_page.success == 1, native_page.error
-    native_rows = csv.DictReader(io.StringIO(native_page.result["csv"]))
-    assert list(native_rows) == []
+    assert native.result["data"] == []
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
         db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
@@ -532,7 +337,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     assert actual["rows"] == []
     assert actual["row_count"] == 0
-    assert [column["name"] for column in actual["columns"]] == native_rows.fieldnames
+    assert [column["name"] for column in actual["columns"]] == native.result["columns"]
     assert {column["name"]: column["type"] for column in actual["columns"]} == {
         **{item.removeprefix("scores."): "string" for item in dimensions},
         "score_total": "number",
@@ -578,18 +383,12 @@ def test_published_dashboard_keeps_distinct_native_models(query_tool, monkeypatc
         assert diagnostic in result.error
         assert list(tools.queries_dir.glob("*.metric.json")) == []
 
-    assert_rejected(["Scores"], "knowledge-base subject path")
-    monkeypatch.setattr(
-        query_tool,
-        "metric_record",
-        lambda name, path: FuncToolResult(success=1, result={"name": name, "path": ["Scores"]}),
-    )
     assert_rejected(["Wrong"], "does not match")
 
     for metric in ("score_total", "score_double"):
         result = tools.save_metric_query_template(
             name=metric,
-            query={"metric": {"path": ["Scores"], "name": metric}},
+            query={"metric": {"name": metric}},
             goal=metric,
             hypothesis="Each model retains its calculation",
             params=[],
@@ -613,7 +412,12 @@ def test_published_dashboard_keeps_distinct_native_models(query_tool, monkeypatc
     for recipe, expected in zip(recipes, (151.0, 302.0)):
         resolved = resolve_metric_query_snapshot(recipe, files=files)
         payload, _ = execute_published_metric_query(
-            resolved, runtime_config=query_tool.runtime.config, db_tool=db_tool, params={}, policy_context={}
+            resolved,
+            semantic_tools=query_tool,
+            runtime_config=query_tool.runtime.config,
+            db_tool=db_tool,
+            params={},
+            policy_context={},
         )
         assert payload.rows == [{recipe.metric.name: expected}]
 
@@ -680,17 +484,7 @@ async def test_dashboard_preview_uses_project_model_and_published_query_uses_fro
     assert query.model_snapshot == content
 
 
-def test_mixed_conditions_preserve_input_and_result_scopes(query_tool):
-    result = query_tool.query_metrics(
-        metrics=["score_total"],
-        dimensions=PRODUCT_ITEM,
-        where="scores.score > 5 AND (score_total >= 9 OR score_total = 5)",
-        context_filter="scores.product = 'p2'",
-    )
-    assert [(r["product"], r["item"]) for r in _rows(query_tool, result)] == [("p2", "j")]
-
-
-def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
+def test_where_scopes_a_metric_composed_from_rank(query_tool):
     model = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
     document = yaml.safe_load(model.read_text())
     document["metrics"].append(
@@ -704,4 +498,211 @@ def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
     )
     model.write_text(yaml.safe_dump(document))
     result = query_tool.query_metrics(metrics=["doubled_rank"], dimensions=PRODUCT_ITEM, where="scores.item = 'b'")
-    assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(query_tool, result)] == [("p1", "b", 6)]
+    assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(result)] == [("p1", "b", 2)]
+
+
+@pytest.fixture
+def shop(query_tool, tmp_path):
+    config = query_tool.agent_config
+    # Keep this fixture's DuckDB file separate in the process-wide connection pool.
+    config.services.datasources[config.current_datasource].datasource_id = tmp_path.name
+    model = config.path_manager.semantic_model_path(config.current_datasource) / "shop.yml"
+    model.write_bytes((FIXTURE_DIR.parent / "derived_shop/model.yaml").read_bytes())
+    with duckdb.connect(str(tmp_path / "window_filters.duckdb")) as connection:
+        connection.execute("""
+            CREATE TABLE orders(customer_id INTEGER, order_day DATE, channel VARCHAR, category VARCHAR, amount INTEGER);
+            INSERT INTO orders VALUES
+            (1, '2025-01-01', 'online', 'Electronics', 710),
+            (1, '2025-01-02', 'store', 'Electronics', 120),
+            (2, '2025-02-01', 'store', 'Books', 600)
+        """)
+    return model
+
+
+@pytest.mark.asyncio
+async def test_native_metric_metadata_and_cross_file_identity(query_tool, shop):
+    from datus.tools.semantic_tools.dosi.authoring import DosiAuthoringError
+
+    runtime = query_tool.runtime
+    catalog = {m.name: m for m in await runtime.list_metrics(path=["Sales", "Revenue"])}
+    inherited = catalog["customer_month.revenue"]
+    assert inherited.path == ["Sales", "Revenue"]
+    assert (inherited.unit, inherited.format) == ("USD", "#,##0.00")
+    assert catalog["orders.revenue"].metadata["owner"] == "Finance"
+    with pytest.raises(DosiAuthoringError, match="not found"):
+        runtime.read_metric_source(inherited.name)
+
+    other = yaml.safe_load(shop.read_text())
+    other["name"] = "other"
+    other["datasets"][0]["name"] = "other_orders"
+    other["datasets"][1]["nonportable_extensions"][0]["data"]["derived"]["query"]["metrics"] = ["other_orders.revenue"]
+    other["datasets"][1]["nonportable_extensions"][0]["data"]["derived"]["query"]["group_by"] = [
+        "other_orders.customer_id"
+    ]
+    other["metrics"] = []
+    sibling = shop.with_name("other.yml")
+    sibling.write_text(yaml.safe_dump(other))
+    validation = await runtime.validate_semantic(semantic_model_name="shop")
+    assert not validation.valid
+    assert any("duplicate_metric: 'customer_month.revenue'" in issue.message for issue in validation.issues)
+
+
+@pytest.mark.asyncio
+async def test_where_changes_share_population_and_preview_refuses_metrics(query_tool, shop):
+    from datus.api.models.explorer_models import MetricPreviewInput
+    from datus.api.services.explorer_service import ExplorerService
+
+    runtime = query_tool.runtime
+    result = await runtime.query_metrics(
+        ["orders.revenue"], dimensions=["orders.channel"], where="orders.channel = 'online'"
+    )
+    assert len(result.data) == 1 and list(result.data[0].values()) == ["online", 710]
+    shares = await runtime.query_metrics(["category_share"], dimensions=["orders.category"])
+    assert sorted(row["category_share"] for row in shares.data) == pytest.approx([600 / 1430, 830 / 1430])
+    filtered = await runtime.query_metrics(
+        ["category_share"], dimensions=["orders.category"], where="orders.category = 'Electronics'"
+    )
+    assert [row["category_share"] for row in filtered.data] == [1.0]
+    service = ExplorerService(query_tool.agent_config)
+    response = await service.preview_metric(
+        MetricPreviewInput(subject_path=["Sales", "Revenue", "orders.revenue"], where="orders.revenue > 1000")
+    )
+    assert response.success is True, response.errorMessage
+    assert response.data.preflight_error.code == "metric_in_where"
+    assert "before" in response.data.preflight_error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "fallback", "published"])
+async def test_inherited_metric_dashboard_rechecks_current_grants(query_tool, shop, monkeypatch, mode):
+    import json
+
+    from datus.api.services.dashboard_service import DashboardService, _load_local_template_pair
+    from datus.tools.func_tool import DashboardArtifactTools
+    from datus.tools.func_tool._visual_artifact_helpers import coerce_uses_arg
+
+    config = query_tool.agent_config
+    reader = "gen_visual_dashboard"
+    scope = {"metrics": "Sales"}
+    config.agentic_nodes[reader] = {"scoped_context": scope}
+    semantic = SemanticTools(config, sub_agent_name=reader, enforce_metric_scope=True)
+    semantic.metric_rag.upsert_batch(
+        [
+            {
+                "name": "orders.revenue",
+                "subject_path": ["Sales", "Revenue"],
+                "yaml_path": str(shop),
+                "semantic_model_name": "shop",
+                "description": "Sales amount",
+            },
+            {
+                "name": "returns.customer_count",
+                "subject_path": ["Returns"],
+                "yaml_path": str(shop),
+                "semantic_model_name": "shop",
+                "description": "Customers with returns",
+            },
+        ]
+    )
+    metric = {"name": "customer_month.revenue"}
+    assert metric["name"] in semantic.engine_tools().call("list_metrics", {}).result
+    refs = coerce_uses_arg({"metrics": [metric]}, semantic_tools=semantic)
+    assert refs.metrics[0].path == ["Sales", "Revenue"]
+    result = semantic.query_metrics(metrics=[metric["name"]])
+    assert float(next(iter(_rows(result)[0].values()))) == 1430
+
+    tools = DashboardArtifactTools(
+        agent_config=config, db_func_tool=DBFuncTool(agent_config=config), semantic_tools=semantic
+    )
+    assert tools.start_new_dashboard("retail", "Sales", "Revenue").success == 1
+
+    def save(name):
+        return tools.save_metric_query_template(
+            name=name, query={"metric": metric}, goal="Revenue", hypothesis="Sales total", params=[], sample_params={}
+        )
+
+    saved = save("sales")
+    assert saved.success == 1, saved.error
+    recipe = json.loads((tools.queries_dir / "sales.metric.json").read_text())
+    assert recipe["metric"]["path"] == recipe["metric_detail"]["path"] == ["Sales", "Revenue"]
+    root = Path(config.project_root)
+    dashboard = DashboardService(config)
+    pair = await _load_local_template_pair(root, "retail", "sales")
+
+    async def load_published(version):
+        assert version == 1
+        return pair
+
+    async def open_dashboard():
+        return await dashboard.run_query(
+            project_files_root=root,
+            dashboard_slug="retail",
+            query_slug="sales",
+            params={},
+            published_version=1 if mode == "published" else None,
+            published_template_loader=load_published,
+        )
+
+    if mode != "live":
+        # Prove the authorization check uses the snapshot even without a live model.
+        content = shop.read_bytes()
+        shop.unlink()
+    opened = await open_dashboard()
+    assert opened.success is True, opened.errorMessage
+    assert list(opened.data.rows[0].values()) == [1430]
+    execute = DBFuncTool.execute_read_enforced
+
+    def revoke_during_read(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        assert result.success and result.sql_return.num_rows == 1
+        scope["metrics"] = "Returns"
+        return result
+
+    with monkeypatch.context() as change:
+        change.setattr(DBFuncTool, "execute_read_enforced", revoke_during_read)
+        revoked = await open_dashboard()
+    assert scope["metrics"] == "Returns"
+    assert not revoked.success and revoked.errorCode == "POLICY_DENIED" and revoked.data is None
+
+    denied = await open_dashboard()
+    assert not denied.success and denied.errorCode == "POLICY_DENIED", denied.errorMessage
+    if mode != "live":
+        shop.write_bytes(content)
+    rejected = semantic.query_metrics(metrics=[metric["name"]])
+    assert not rejected.success and rejected.result["code"] == "metric_outside_scope"
+    assert "outside" in save("private").error
+    assert not (tools.queries_dir / "private.metric.json").exists()
+    # Even a stale or externally supplied grant for the alias is insufficient.
+    monkeypatch.setattr(semantic, "_metric_subject_paths", lambda *a, **kw: {metric["name"]: ["Sales", "Revenue"]})
+    rejected = semantic.query_metrics(metrics=[metric["name"]])
+    assert not rejected.success and rejected.result["code"] == "metric_outside_scope"
+
+
+@pytest.mark.asyncio
+async def test_metric_without_directory_saves_an_explicit_empty_path(query_tool, shop):
+    import json
+
+    from datus.api.services.dashboard_service import DashboardService
+    from datus.tools.func_tool import DashboardArtifactTools
+
+    config = query_tool.agent_config
+    tools = DashboardArtifactTools(
+        agent_config=config, db_func_tool=DBFuncTool(agent_config=config), semantic_tools=query_tool
+    )
+    assert tools.start_new_dashboard("legacy", "Sales", "Quantity").success == 1
+    saved = tools.save_metric_query_template(
+        name="quantity",
+        query={"metric": {"name": "quantity_total"}},
+        goal="Quantity",
+        hypothesis="All orders",
+        params=[],
+        sample_params={},
+    )
+    assert saved.success == 1, saved.error
+    recipe = json.loads((tools.queries_dir / "quantity.metric.json").read_text())
+    assert recipe["metric"]["path"] == recipe["metric_detail"]["path"] == []
+    opened = await DashboardService(config).run_query(
+        project_files_root=Path(config.project_root), dashboard_slug="legacy", query_slug="quantity", params={}
+    )
+    assert opened.success is True, opened.errorMessage
+    assert opened.data.rows == [{"quantity_total": 3}]

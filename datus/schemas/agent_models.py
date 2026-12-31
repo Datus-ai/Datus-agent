@@ -4,9 +4,7 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, StrictStr, ValidationInfo, field_validator
-
-from datus.configuration.legacy_tool_names import expand_replaced_tools
+from pydantic import BaseModel, Field, StrictStr, field_validator
 
 
 class ScopedContextLists(BaseModel):
@@ -115,12 +113,12 @@ class SubAgentConfig(BaseModel):
     )
     tools: str = Field(default="", init=True, description="Native tools to be used by sub-agents")
 
-    @field_validator("tools", mode="before")
+    skills: Optional[str] = None
+    permissions: Optional[Dict[str, Any]] = None
+
+    @field_validator("tools", "skills", mode="before")
     @classmethod
-    def normalize_tools(cls, value, info: ValidationInfo):
-        # A replaced tool name (sub-agents built by the API, the editor or a
-        # parent agent) becomes its successors here, as agent.yml's do on load.
-        value = expand_replaced_tools(str(info.data.get("system_prompt") or ""), value)
+    def normalize_tools(cls, value):
         if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
             return ",".join(item.strip() for item in value if item.strip())
         return value
@@ -201,6 +199,11 @@ class SubAgentConfig(BaseModel):
             "mcp": self.mcp,
             "rules": list(self.rules or []),
         }
+
+        if self.skills is not None:
+            payload["skills"] = self.skills
+        if self.permissions is not None:
+            payload["permissions"] = self.permissions
 
         if self.node_class:
             payload["node_class"] = self.node_class

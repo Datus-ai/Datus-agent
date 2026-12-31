@@ -1,9 +1,6 @@
 # Minimal Dosi model for the Agent's query-filter integration suite: one
 # scored-items table, one plain metric and two window metrics (a rank and its
-# partition count). The dataset and window metrics mirror the `scores` scenario
-# of the engine's own datus_window corpus, so the numbers the engine pins there
-# (`result_filter_keeps_population_ranks`, `context_filter_scopes_rank_population`)
-# are the numbers this suite expects through the Agent tool.
+# partition count). Input filters narrow the population before ranking.
 
 version: "0.2.0.dev0"
 

@@ -121,7 +121,7 @@ agent:
       system_prompt: gen_sql
       prompt_language: en
       max_turns: 30
-      tools: db_tools.*, context_search_tools.*, filesystem_tools.*, scheduler_tools.*
+      tools: db_tools.*, context_search_tools.*, filesystem_tools.*
       agent_description: "You are a specialized AI assistant for SQL generation"
       rules:
         - Use filesystem tools to read SQL files from the current directory (*/*.sql) as reference examples
@@ -134,7 +134,7 @@ agent:
       system_prompt: gen_sql
       prompt_language: en
       max_turns: 30
-      tools: db_tools.*, context_search_tools.*, filesystem_tools.*, scheduler_tools.*
+      tools: db_tools.*, context_search_tools.*, filesystem_tools.*
       agent_description: "You are a specialized AI assistant for SQL generation"
       rules:
         - Use filesystem tools to read SQL files from the current directory (*/*.sql) as reference examples

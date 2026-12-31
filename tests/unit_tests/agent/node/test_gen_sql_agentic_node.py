@@ -15,12 +15,15 @@ real PathManager.
 """
 
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
 
+from datus.agent.node.node_factory import create_interactive_node
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
@@ -103,7 +106,7 @@ class TestGenSQLAgenticNodeInit:
 
         real_agent_config.agentic_nodes["custom_gen_sql_db"] = {
             "system_prompt": "gen_sql",
-            "tools": "db_tools.read_query",
+            "tools": ["db_tools.execute_sql"],
             "max_turns": 5,
         }
         node = GenSQLAgenticNode(
@@ -3057,3 +3060,31 @@ class TestRuntimeSchemaPromotion:
         assert initial_schemas == linking.result.table_schemas == [initial_schema]
         assert len(mock_llm_create.tool_results) == 1
         assert len(mock_llm_create.call_history) == 1
+
+
+def test_the_engines_skills_are_loaded_when_metrics_are_asked_for(real_agent_config, mock_llm_create, monkeypatch):
+    """Declaring them must not hide the skills of the installed database adapters."""
+    fixture = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution/model.yaml"
+    models = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+    models.mkdir(parents=True, exist_ok=True)
+    (models / "model.yaml").write_text(fixture.read_text())
+    adapter = Path(real_agent_config.project_root) / ".datus/skills/db-starrocks-sql"
+    adapter.mkdir(parents=True)
+    monkeypatch.chdir(real_agent_config.project_root)
+    (adapter / "SKILL.md").write_text("---\nname: db-starrocks-sql\ndescription: StarRocks SQL.\n---\nUse StarRocks.\n")
+    real_agent_config.agentic_nodes["gen_sql"].pop("tools")
+
+    node = create_interactive_node("gen_sql", real_agent_config)
+    node._prepare_turn_tools()
+    prompt = node._get_system_prompt()
+    assert "Load the `dosi-query` skill before the first metric query" in prompt
+    assert "Load the `dosi-attribution` skill" in prompt
+    announced = prompt.split("<available_skills>", 1)[1].split("</available_skills>", 1)[0]
+    names = set(re.findall(r'<skill name="([^"]+)">', announced))
+    assert {"db-starrocks-sql", "dosi-query", "dosi-attribution"} <= names
+    assert {name for name in names if not name.startswith("db-")} == {"dosi-query", "dosi-attribution"}
+
+    node.node_config["tools"] = "db_tools.*"
+    node._rebuild_tools()
+    node._prepare_turn_tools()
+    assert "Load the `dosi-query` skill" not in node._get_system_prompt()

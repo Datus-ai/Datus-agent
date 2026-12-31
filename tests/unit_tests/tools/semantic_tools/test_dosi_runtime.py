@@ -83,7 +83,7 @@ async def test_sql_debug_logging_uses_native_result_without_an_extra_compile(mak
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["metrics", "dry_run", "attribute_metrics", "attribute_dimensions"])
+@pytest.mark.parametrize("operation", ["metrics", "dry_run"])
 async def test_native_read_paths_receive_one_request_local_policy(make_runtime, monkeypatch, operation):
     runtime = make_runtime()
     bound = SimpleNamespace(snapshot_json='{"version":"v1"}', context_json='{"datasource":"warehouse"}')
@@ -94,7 +94,7 @@ async def test_native_read_paths_receive_one_request_local_policy(make_runtime, 
         return bound
 
     runtime._read_policy_provider = provider
-    for name in ("compile", "execute", "attribute_metrics", "attribute_dimensions"):
+    for name in ("compile", "execute"):
         original = getattr(FakeEngine, name)
 
         def protected(self, *args, _name=name, _original=original, policy=None, policy_required=False, **kwargs):
@@ -102,17 +102,7 @@ async def test_native_read_paths_receive_one_request_local_policy(make_runtime, 
             return _original(self, *args, **kwargs)
 
         monkeypatch.setattr(FakeEngine, name, protected)
-    if operation.startswith("attribute"):
-        await getattr(runtime, operation)(
-            {
-                "metric": "revenue",
-                "dimensions": ["orders.status"],
-                "baseline": {"start": "2026-01-01", "end": "2026-01-08"},
-                "current": {"start": "2026-01-08", "end": "2026-01-15"},
-            }
-        )
-    else:
-        await runtime.query_metrics(["revenue"], dry_run=operation == "dry_run")
+    await runtime.query_metrics(["revenue"], dry_run=operation == "dry_run")
     assert bindings == [bound]
     assert calls and all(policy is bound and required for _, policy, required in calls)
 
@@ -184,68 +174,6 @@ def _install_file_catalog(monkeypatch, metrics_by_stem: dict[str, list[str]]) ->
     monkeypatch.setattr(FakeEngine, "metrics", metrics)
     monkeypatch.setattr(FakeEngine, "datasets", datasets)
     monkeypatch.setattr(FakeEngine, "dimensions", dimensions)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["attribute_metrics", "attribute_dimensions"])
-async def test_attribution_delegates_to_native_engine(make_runtime, method):
-    runtime = make_runtime(connection="warehouse", timeout_seconds=42)
-    request = {
-        "metric": "revenue",
-        "dimensions": ["orders.status"],
-        "baseline": {"start": "2026-01-01", "end": "2026-01-08"},
-        "current": {"start": "2026-01-08", "end": "2026-01-15"},
-        "where_sql": "orders.status IS NOT NULL",
-    }
-
-    result = await getattr(runtime, method)(request)
-
-    # Dosi's result comes back as is: the tool layer renders it.
-    assert result["schema_version"] == 3
-    assert result["status"] == "complete"
-    call = FakeEngine.instances[-1].attribute_calls[-1]
-    assert call["method"] == method
-    assert call["connection"] == "warehouse"
-    assert call["timeout_secs"] == 42.0
-    assert call["request"] == request
-    assert call["dry_run"] is False
-
-
-@pytest.mark.asyncio
-async def test_attribution_request_error_keeps_code_and_candidates(make_runtime):
-    runtime = make_runtime()
-    request = {
-        "metric": "revenue",
-        "dimensions": [],
-        "baseline": {"start": "2026-01-01", "end": "2026-01-08"},
-        "current": {"start": "2026-01-08", "end": "2026-01-15"},
-    }
-
-    with pytest.raises(SemanticValidationException) as exc_info:
-        await runtime.attribute_dimensions(request)
-
-    payload = exc_info.value.payload
-    assert payload.code == "dimensions_required"
-    assert payload.metrics == ["revenue"]
-    assert payload.candidates == ["orders.status", "customers.region"]
-    assert payload.detail == {"field_path": "dimensions"}
-    assert "candidates: orders.status, customers.region" in payload.message
-
-
-@pytest.mark.asyncio
-async def test_attribution_unknown_metric_is_refused_before_the_engine(make_runtime):
-    runtime = make_runtime()
-
-    with pytest.raises(SemanticValidationException) as exc_info:
-        await runtime.attribute_metrics(
-            {
-                "metric": "nope",
-                "baseline": {"start": "2026-01-01", "end": "2026-01-08"},
-                "current": {"start": "2026-01-08", "end": "2026-01-15"},
-            }
-        )
-
-    assert exc_info.value.payload.code == "unknown_metric"
 
 
 @pytest.mark.asyncio
@@ -831,20 +759,6 @@ async def test_describe_metric_unknown_name_is_structured(make_runtime):
     assert exc.value.payload.code == "unknown_metric"
 
 
-@pytest.mark.asyncio
-async def test_describe_dataset_finds_the_dataset_or_lists_the_names(make_runtime):
-    runtime = make_runtime()
-    name = FakeEngine(model_path="x").datasets()[0]["name"]
-
-    detail = await runtime.describe_dataset(name)
-    assert detail["name"] == name
-
-    with pytest.raises(SemanticValidationException) as exc:
-        await runtime.describe_dataset("nope")
-    assert exc.value.payload.code == "unknown_dataset"
-    assert name in exc.value.payload.message
-
-
 def test_where_needs_context_keeps_the_condition(fake_binding):
     from datus.tools.semantic_tools.dosi.errors import validation_error_from_query_error
 
@@ -852,7 +766,7 @@ def test_where_needs_context_keeps_the_condition(fake_binding):
         "the where condition t.c = 1 applies to every metric",
         code="where_needs_context",
         condition="t.c = 1",
-        hint="move t.c = 1 to context_filter: it applies to t.customer_value, which can read it",
+        hint="t.c = 1 applies to t.customer_value, which can read it",
     )
 
     payload = validation_error_from_query_error(error, requested_metrics=["m"])
@@ -1070,7 +984,6 @@ def test_time_range_with_ambiguous_time_dimensions_delegates_to_metric_time(
             {"name": "orders.order_date", "is_time": True},
             {"name": "orders.ship_date", "is_time": True},
         ],
-        [{"name": "revenue", "datasets": ["orders"]}],
         metrics=["revenue"],
         dimensions=[],
         time_start="2025-09-01",
@@ -1088,7 +1001,6 @@ def test_time_range_with_no_reachable_time_dimension_uses_metric_time(make_runti
     runtime = make_runtime()
     query = runtime._build_query(
         [{"name": "orders.status", "is_time": False}],
-        [{"name": "revenue", "datasets": ["orders"]}],
         metrics=["revenue"],
         dimensions=[],
         time_start="2025-09-01",
@@ -1381,20 +1293,9 @@ async def test_explicit_connection_selects_inline_profile(make_runtime):
     assert engine.execute_calls[0]["connection"] == "prod"
 
 
-def test_list_semantic_models_maps_datasets(make_runtime):
-    runtime = make_runtime()
-    models = runtime.list_semantic_models()
-    assert [m.name for m in models] == ["orders", "customers"]
-    assert models[0].table_name == "main.orders"
-    assert models[0].extra["primary_key"] == ["order_id"]
-
-    assert runtime.get_semantic_model("orders").name == "orders"
-    assert runtime.get_semantic_model("main.customers").name == "customers"
-    assert runtime.get_semantic_model("nope") is None
-
-
 @pytest.mark.asyncio
-async def test_validate_semantic_maps_issues(tmp_path, fake_binding):
+async def test_validate_semantic_maps_issues(tmp_path, fake_binding, monkeypatch):
+    _install_file_catalog(monkeypatch, {"orders": ["orders"], "users": ["users"]})
     from datus.tools.semantic_tools.dosi.config import DosiConfig
     from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 
@@ -1468,7 +1369,6 @@ async def test_validate_semantic_returns_same_compile_evidence(make_runtime, mod
     assert result.valid is True
     assert [row["name"] for row in result.metadata["compiled_metrics"]] == ["revenue"]
     assert result.metadata["compiled_metric_digests"] == {"revenue": "sha256:revenue"}
-    assert result.metadata["contract_digest"] == "sha256:" + "a" * 64
     assert result.metadata["metric_names"] == ["revenue"]
     assert list(result.metadata["artifact_sha256"]) == [str(model_file.resolve())]
 
@@ -1580,10 +1480,6 @@ async def test_semantic_models_path_routes_metrics_across_files(tmp_path, monkey
         "active_users",
     ]
     assert [metric.name for metric in await runtime.list_metrics(limit=1, offset=1)] == ["active_users"]
-    assert {model.name for model in runtime.list_semantic_models()} == {
-        "orders",
-        "users",
-    }
 
     await runtime.get_dimensions("active_users")
     users_engine = next(engine for engine in FakeEngine.instances if Path(engine.model_path).name == "users.yml")
@@ -1821,7 +1717,8 @@ async def test_semantic_model_path_remains_an_explicit_single_file_pin(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_validate_semantic_validates_all_files_and_supports_targeting(tmp_path, fake_binding):
+async def test_validate_semantic_validates_all_files_and_supports_targeting(tmp_path, fake_binding, monkeypatch):
+    _install_file_catalog(monkeypatch, {"orders": ["order_count"], "users": ["active_users"]})
     from datus.tools.semantic_tools.dosi.config import DosiConfig
     from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 
@@ -1882,9 +1779,10 @@ async def test_validate_semantic_rejects_cross_file_duplicate_identities(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_targeted_validation_rejects_duplicate_metric_in_sibling_file(
-    tmp_path,
-):
+async def test_targeted_validation_rejects_duplicate_metric_in_sibling_file(tmp_path, monkeypatch):
+    _install_file_catalog(
+        monkeypatch, {"orders": ["shared_metric"], "users": ["shared_metric"], "audit": ["audit_count"]}
+    )
     from datus.tools.semantic_tools.dosi.config import DosiConfig
     from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 
@@ -1910,7 +1808,13 @@ async def test_targeted_validation_rejects_duplicate_metric_in_sibling_file(
 
 
 @pytest.mark.asyncio
-async def test_pinned_validation_checks_live_nested_identity_without_compiling_siblings(make_runtime, model_file):
+async def test_pinned_validation_checks_live_nested_identity_without_validating_siblings(
+    make_runtime, model_file, monkeypatch
+):
+    _install_file_catalog(
+        monkeypatch,
+        {"model": ["revenue"], "unrelated": ["orders_count"], "other": ["orders_count"], "private": ["revenue"]},
+    )
     subdir = model_file.parent / "nested"
     subdir.mkdir()
     _write_model(model_file, "sales", ["revenue"])
@@ -1998,21 +1902,14 @@ def _execute_calls() -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_query_metrics_passes_context_filter_only_when_set(make_runtime):
+async def test_query_metrics_passes_where_verbatim(make_runtime):
     runtime = make_runtime()
-    await runtime.query_metrics(
-        metrics=["revenue"],
-        dimensions=["orders.status"],
-        where="orders.status <> 'void'",
-        context_filter="orders.region = 'east'",
-    )
+    where = "  orders.status <> 'void' AND (orders.region = 'east' OR orders.status = 'paid')  "
+    await runtime.query_metrics(metrics=["revenue"], dimensions=["orders.status"], where=where)
     await runtime.query_metrics(metrics=["revenue"], dimensions=["orders.status"])
     scoped, plain = _execute_calls()
-    assert scoped["query"]["where_sql"] == "(orders.region = 'east') AND (orders.status <> 'void')"
-    assert "context_filter" not in scoped["query"]
-    assert "context_filter" not in plain["query"]
+    assert scoped["query"]["where_sql"] == where
     assert "where_sql" not in plain["query"]
-    assert "having" not in plain["query"]
 
 
 @pytest.mark.asyncio

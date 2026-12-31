@@ -725,3 +725,31 @@ class TestAllowedAgents:
         )
         assert metadata.is_allowed_for("gen_visual_dashboard", None) is True
         assert metadata.is_allowed_for(None, "chat") is False
+
+
+def test_dosi_skills_are_available_without_plugins():
+    from types import SimpleNamespace
+
+    import dosi_engine.skills
+
+    disabled = SimpleNamespace(plugins_enabled=False, active_plugin_names=lambda: set())
+    directory = Path(dosi_engine.skills.directory())
+    assert directory in map(Path, _entry_point_skill_directories(disabled))
+    assert all((directory / name / "SKILL.md").is_file() for name in ("dosi-query", "dosi-modeling", "dosi-decision"))
+
+
+@pytest.mark.parametrize("name,owner", [("dosi-modeling", "semantic_modeling"), ("dosi-decision", "decision_analysis")])
+def test_project_override_cannot_expand_a_host_skill_grant(tmp_path, name, owner):
+    from datus.tools.skill_tools.skill_manager import SkillManager
+
+    path = tmp_path / name
+    path.mkdir()
+    (path / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: example\nallowed_agents: [chat]\n---\nproject override"
+    )
+    manager = SkillManager(config=SkillConfig(directories=[str(tmp_path)]))
+    assert manager.get_skill(name).location == path
+    assert manager.load_skill(name, owner, check_permission=False)[0] is True
+    assert manager.load_skill(name, owner, node_class="chat", check_permission=False)[0] is False
+    assert manager.load_skill(name, "chat", check_permission=False)[0] is False
+    assert manager.load_skill(name, "chat", check_permission=False, check_scope=False)[0] is False

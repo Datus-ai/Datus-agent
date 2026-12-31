@@ -2,14 +2,12 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""The ontology tools against the real Dosi binding on the aviation fixture.
+"""An agent's ontology tools over the aviation fixture: the installed engine, the project's
+ontology directory and a real database.
 
-The fixture is the Dosi aviation scenario: flights reach airports through two
-roles (origin / destination) and again through their route, alert status and
-priority are closed value sets, and delays and alerts are two children of a
-flight. Each case below is a question the ontology answers and the model alone
-does not. Cases that need ``Engine.describe`` / ``paths`` skip on a binding that
-predates them; loading and dataset-spelled queries run on every binding.
+Flights reach airports through two roles (origin / destination) and again through their
+route, and alert status is a closed value set: each case is a question the ontology
+answers and the model alone does not.
 """
 
 from __future__ import annotations
@@ -29,7 +27,6 @@ from datus.tools.semantic_tools.dosi.engine import (
     binding_supports_mapping_documents,
     binding_supports_ontology,
 )
-from datus.utils.query_result_text import parse_query_result_text
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.nightly]
 
@@ -40,6 +37,9 @@ SEED_PATH = FIXTURE_ROOT / "aviation" / "seed.sql"
 # holding the ontology and an apache/ossie#458 mapping document whose
 # semantic_model_ref.iri names ../semantic_models/aviation/aviation.yaml.
 ONTOLOGY_DIR = Path(__file__).parents[2] / "data" / "ontology"
+
+# What an agent that answers from the ontology is given.
+ONTOLOGY_GROUPS = ("browse", "ontology", "query")
 
 requires_ontology_binding = pytest.mark.skipif(
     not binding_supports_ontology(),
@@ -87,18 +87,20 @@ def _tools(config: AgentConfig, **kwargs) -> SemanticTools:
 
 @pytest.fixture
 def ontology_tools(agent_config) -> SemanticTools:
-    tool = _tools(agent_config, ontology_enabled=True)
+    tool = _tools(agent_config, tool_groups=ONTOLOGY_GROUPS)
     assert type(tool.runtime).__module__ == "datus.tools.semantic_tools.dosi.runtime"
     return tool
 
 
-def _rows(tool: SemanticTools, result) -> list[dict[str, str]]:
-    """The full rows behind a query's result text, from the cache it names."""
+def _ask(tools: SemanticTools, tool: str, /, **arguments):
+    return tools.engine_tools().call(tool, arguments)
+
+
+def _rows(result) -> list[list[str]]:
+    """The rows of an answer: what follows the blank line after its notes, without the header."""
     assert result.success == 1, result.error
-    text = parse_query_result_text(result.result)
-    assert text is not None, result.result
-    cached = tool.get_cached_query_metrics_result(text.result_id)
-    return list(csv.DictReader(io.StringIO(cached["csv"])))
+    table = result.result.split("\n\n", 1)[1]
+    return list(csv.reader(io.StringIO(table)))[1:]
 
 
 class TestLoading:
@@ -114,10 +116,19 @@ class TestLoading:
         [graph] = runtime_lineage(runtime)
         assert "ontology" not in graph or not graph["ontology"]
 
+    def test_concept_tools_are_for_the_agents_that_read_the_ontology(self, agent_config, ontology_tools):
+        concept_tools = {"describe_concept", "find_concept_paths"}
+        assert concept_tools <= {tool.name for tool in ontology_tools.available_tools()}
+        others = _tools(agent_config)
+        assert not concept_tools & {tool.name for tool in others.available_tools()}
+        by_path = _ask(
+            others, "query_metrics", metrics=["delayed_flights"], group_by=["Delay.flight.departs_from.code"]
+        )
+        assert by_path.success == 0
+
     def test_dataset_spelled_metric_query_is_unchanged(self, ontology_tools):
-        result = ontology_tools.query_metrics(metrics=["total_delay_minutes"], dimensions=["carriers.iata_code"])
-        rows = {row["iata_code"]: int(row["total_delay_minutes"]) for row in _rows(ontology_tools, result)}
-        assert rows == {"SK": 264, "UA": 84}
+        result = _ask(ontology_tools, "query_metrics", metrics=["total_delay_minutes"], group_by=["carriers.iata_code"])
+        assert {code: int(minutes) for code, minutes in _rows(result)} == {"SK": 264, "UA": 84}
 
 
 def runtime_lineage(runtime):
@@ -129,94 +140,58 @@ def runtime_lineage(runtime):
 @requires_ontology_binding
 class TestOntologyAnswers:
     def test_catalog_names_the_concepts(self, ontology_tools):
-        result = ontology_tools.describe_concept()
-        assert result.success == 1, result.error
-        names = {row["name"] for row in result.result["concepts"]}
+        catalog = _ask(ontology_tools, "describe_concept")
+        assert catalog.success == 1, catalog.error
+        names = {line.split(":", 1)[0] for line in catalog.result.splitlines()}
         assert {"Airport", "Flight", "FlightAlert", "Delay"} <= names
 
     def test_concept_detail_carries_closed_value_sets(self, ontology_tools):
-        result = ontology_tools.describe_concept("FlightAlert")
-        assert result.success == 1, result.error
-        domains = {prop["path"]: prop.get("domain") for prop in result.result["properties"]}
-        assert domains["FlightAlert.status"] == ["OPEN", "RESOLVED"]
-        assert domains["FlightAlert.priority"] == ["P0", "P1", "P2", "P3"]
+        alert = _ask(ontology_tools, "describe_concept", name="FlightAlert")
+        assert alert.success == 1, alert.error
+        lines = alert.result.splitlines()
+        assert "- FlightAlert.status: OPEN, RESOLVED" in lines
+        assert "- FlightAlert.priority: P0, P1, P2, P3" in lines
 
     def test_unknown_concept_is_a_structured_rejection(self, ontology_tools):
-        result = ontology_tools.describe_concept("Spaceship")
-        assert result.success == 0
-        assert result.result["code"] == "unknown_concept"
+        unknown = _ask(ontology_tools, "describe_concept", name="FlightAlerts")
+        assert unknown.success == 0
+        code, message, fix = unknown.error.splitlines()
+        assert code == "error unknown_concept"
+        assert "FlightAlerts" in message
+        assert fix == "fix: use one of: Flight, FlightAlert"
 
     def test_four_paths_to_an_airport_are_two_meanings(self, ontology_tools):
-        result = ontology_tools.find_concept_paths("Flight", "Airport")
-        assert result.success == 1, result.error
-        assert {path["path"] for path in result.result["paths"]} == {
+        lines = _ask(ontology_tools, "find_concept_paths", **{"from": "Flight", "to": "Airport"}).result.splitlines()
+        assert {line.split(" ", 1)[0] for line in lines if line.startswith("Flight.")} == {
             "Flight.arrives_at",
             "Flight.departs_from",
             "Flight.follows_route.destination",
             "Flight.follows_route.origin",
         }
-        assert len(result.result["equivalences"]) == 2
+        assert sum(line.startswith("same: ") for line in lines) == 2
 
     def test_a_guessed_literal_is_refused_with_the_allowed_values(self, ontology_tools):
-        result = ontology_tools.select_records(
-            from_concept="FlightAlert",
-            fields=["FlightAlert.id"],
-            where="FlightAlert.status = 'unresolved'",
-        )
+        rows = {"from": "FlightAlert", "fields": ["FlightAlert.id"], "where_sql": "FlightAlert.status = 'unresolved'"}
+        result = _ask(ontology_tools, "select_records", **rows)
         assert result.success == 0
-        assert result.result["code"] == "value_not_in_domain"
-        [violation] = result.result["detail"]["violations"]
-        assert violation["allowed"] == ["OPEN", "RESOLVED"]
+        assert "OPEN" in result.error and "RESOLVED" in result.error
 
     def test_records_two_hops_out_by_role(self, ontology_tools):
-        result = ontology_tools.select_records(
-            from_concept="FlightAlert",
-            fields=["FlightAlert.id", "FlightAlert.flight.number", "FlightAlert.flight.arrives_at.name"],
-            where=(
+        rows = {
+            "from": "FlightAlert",
+            "fields": ["FlightAlert.id AS alert", "FlightAlert.flight.arrives_at.name"],
+            "where_sql": (
                 "FlightAlert.status = 'OPEN' AND FlightAlert.priority = 'P1' "
                 "AND FlightAlert.flight.arrives_at.code = 'JFK'"
             ),
-        )
-        assert parse_query_result_text(result.result).columns == [
-            "FlightAlert.id",
-            "FlightAlert.flight.number",
-            "FlightAlert.flight.arrives_at.name",
-        ]
-        rows = _rows(ontology_tools, result)
-        assert {row["FlightAlert.id"] for row in rows} == {"A007", "A011"}
-
-    def test_records_order_by_a_requested_concept_path(self, ontology_tools):
-        result = ontology_tools.select_records(
-            from_concept="FlightAlert",
-            fields=["FlightAlert.id", "FlightAlert.priority"],
-            where="FlightAlert.status = 'OPEN'",
-            order_by=["-FlightAlert.id"],
-        )
-        rows = _rows(ontology_tools, result)
-        ids = [row["FlightAlert.id"] for row in rows]
-        assert ids == sorted(ids, reverse=True)
-        assert len(ids) == 8
-
-    def test_metrics_order_by_a_requested_concept_path(self, ontology_tools):
-        result = ontology_tools.query_metrics(
-            metrics=["delayed_flights"],
-            dimensions=["Delay.flight.arrives_at.code"],
-            order_by=["-Delay.flight.arrives_at.code"],
-        )
-        codes = [row["Delay.flight.arrives_at.code"] for row in _rows(ontology_tools, result)]
-        assert codes == ["SFO", "SEA", "LAX", "JFK"]
-
-    def test_a_metric_grouped_from_the_wrong_root_names_the_fix(self, ontology_tools):
-        result = ontology_tools.query_metrics(metrics=["delayed_flights"], dimensions=["Flight.arrives_at.code"])
-        assert result.success == 0
-        assert result.result["code"] == "invalid_relationship_path"
-        assert "Delay.flight.arrives_at.code" in result.result["candidates"]
+            "order_by": ["alert"],
+        }
+        assert [row[0] for row in _rows(_ask(ontology_tools, "select_records", **rows))] == ["A007", "A011"]
 
     def test_the_role_changes_the_answer(self, ontology_tools):
         def by_airport(path):
-            result = ontology_tools.query_metrics(metrics=["delayed_flights"], dimensions=[path])
-            rows = _rows(ontology_tools, result)
-            return {row[path]: int(row["delayed_flights"]) for row in rows}
+            result = _ask(ontology_tools, "query_metrics", metrics=["delayed_flights"], group_by=[path])
+            return {code: int(flights) for code, flights in _rows(result)}
 
         assert by_airport("Delay.flight.arrives_at.code") == {"LAX": 3, "JFK": 2, "SFO": 2, "SEA": 1}
         assert by_airport("Delay.flight.departs_from.code") == {"SFO": 6, "LAS": 1, "JFK": 1}
@@ -247,7 +222,7 @@ def inline_tools(tmp_path) -> SemanticTools:
     ontology_dir = config.path_manager.ontology_dir
     ontology_dir.mkdir(parents=True)
     shutil.copy(MINI_INLINE_DIR / "mini-flights.mapping.yaml", ontology_dir / "mini-flights.mapping.yaml")
-    return _tools(config, ontology_enabled=True)
+    return _tools(config, tool_groups=ONTOLOGY_GROUPS)
 
 
 @requires_ontology_binding
@@ -259,19 +234,15 @@ class TestInlineMapping:
     def test_the_mapping_alone_is_the_ontology_and_the_model(self, inline_tools):
         runtime = inline_tools.runtime
         assert runtime.has_ontology()
-        [info] = runtime.ontology_info()
-        assert info["name"] == "MiniFlights"
-        assert info["mappings"] == ["mini_flights_mapping"]
 
-    def test_its_metrics_answer_by_concept_path(self, inline_tools):
-        result = inline_tools.query_metrics(
-            metrics=["airport_average_departure_delay"], dimensions=["Flight.departs_from.code"]
+    @pytest.mark.parametrize("groups", [ONTOLOGY_GROUPS, ("browse", "query")], ids=["ontology", "metrics"])
+    def test_an_agent_asks_the_model_in_the_mapping(self, inline_tools, groups):
+        tools = _tools(inline_tools.agent_config, tool_groups=groups)
+        offered = {tool.name for tool in tools.available_tools()}
+        assert {"list_metrics", "query_metrics"} <= offered
+        assert ("describe_concept" in offered) == ("ontology" in groups)
+        answer = tools.engine_tools().call(
+            "query_metrics",
+            {"metrics": ["airport_average_departure_delay"], "group_by": ["Flight.departs_from.code"]},
         )
-        rows = _rows(inline_tools, result)
-        by_origin = {row["Flight.departs_from.code"]: row["airport_average_departure_delay"] for row in rows}
-        assert {code: float(value) for code, value in by_origin.items()} == {
-            "ATL": 16,
-            "DCA": 20,
-            "ORD": 30,
-            "SFO": 32,
-        }
+        assert {code: float(delay) for code, delay in _rows(answer)} == {"ATL": 16, "DCA": 20, "ORD": 30, "SFO": 32}

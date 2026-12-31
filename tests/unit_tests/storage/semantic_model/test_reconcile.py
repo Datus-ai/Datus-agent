@@ -280,7 +280,6 @@ def test_hidden_metric_round_trip_with_native_catalog(project):
     from datus_storage_base.conditions import eq
 
     from datus.tools.func_tool.semantic_tools import SemanticTools
-    from datus.utils.query_result_text import parse_query_result_text
 
     if "include_hidden" not in inspect.signature(dosi_engine.Engine.metrics).parameters:
         pytest.skip("Native extended metadata requires the complete Dosi catalog")
@@ -327,31 +326,31 @@ metrics:
     assert json.loads(rag.list_artifact_rows(str(path))[0]["ai_context_json"]) == "Count registered schools"
     config.agentic_nodes["reader"] = {"scoped_context": {"metrics": "Education.Schools"}}
     tool = SemanticTools(config, sub_agent_name="reader", enforce_metric_scope=True)
-    unscoped = SemanticTools(config).list_metrics()
+    unscoped = SemanticTools(config).engine_tools().call("list_metrics", {})
     assert unscoped.success == 1 and "school_count" not in unscoped.result
-    listing = tool.list_metrics()
+    listing = tool.engine_tools().call("list_metrics", {})
     assert listing.success == 1 and "school_count" not in listing.result
     assert tool.metric_scope_signature(None) == ("school_count",)
-    detail = tool.get_metric("school_count")
+    detail = tool.engine_tools().call("get_metric", {"name": "school_count"})
     assert detail.success == 1, detail.error
     assert {
-        "display_name: Schools",
+        "school_count -- Schools",
         "desired_direction: neutral",
         "ai_context: Count registered schools",
-        "path: Education / Schools",
     } <= set(detail.result.splitlines())
+    assert tool.metric_record("school_count").result["path"] == ["Education", "Schools"]
     assert tool.runtime.artifact_metric_binding("school_count")["datasets"] == ["schools"]
-    schools = tool.get_dataset("schools")
-    enrollments = tool.get_dataset("enrollments")
+    schools = tool.engine_tools().call("get_dataset", {"name": "schools"})
+    enrollments = tool.engine_tools().call("get_dataset", {"name": "enrollments"})
     for dataset in (schools, enrollments):
         assert dataset.success == 1, dataset.error
-        assert "ai_context: Each enrollments row references one schools row" in dataset.result.splitlines()[-1]
+        assert "Each enrollments row references one schools row" in dataset.result.splitlines()[-1]
     assert "ai_context: One row per school" in schools.result
-    assert "display_name: School ID | ai_context: examples: 001" in schools.result
+    assert "School ID; examples: 001" in schools.result
     query = tool.query_metrics(metrics=["school_count"])
     assert query.success == 1, query.error
-    cached = tool.get_cached_query_metrics_result(parse_query_result_text(query.result).result_id)
-    assert cached["csv"].splitlines() == ["school_count", "17686"]
+    cached = query.result
+    assert cached["data"] == [{"school_count": 17686}]
     sql = "SELECT COUNT(CDSCode) FROM schools"
     rag.storage.update(eq("name", "school_count"), {"sql": sql})
     for hidden in (False, True):
@@ -365,9 +364,9 @@ metrics:
         assert synced.synced_files == [str(path)], synced.failures
         (row,) = rag.list_artifact_rows(str(path))
         assert row["display_name"] == "Registered schools"
-        listing = tool.list_metrics()
+        listing = tool.engine_tools().call("list_metrics", {})
         assert listing.success == 1
-        assert ("- school_count (Registered schools)" in listing.result) is (not hidden)
+        assert ("school_count -- Registered schools" in listing.result) is (not hidden)
         assert (row["is_hidden"], row["uid"], row["sql"], row["ai_context_json"]) == (
             hidden,
             "tz4a98xxat96iws9zmbrgj",
@@ -377,7 +376,8 @@ metrics:
         assert [r["name"] for r in rag.search_all_metrics()] == ([] if hidden else ["school_count"])
     config.agentic_nodes["reader"] = {"scoped_context": {"metrics": "Education.Restricted"}}
     assert tool.metric_scope_signature(None) == ()
-    assert tool.get_metric("school_count").result["code"] == "metric_outside_scope"
+    denied = tool.engine_tools().call("get_metric", {"name": "school_count"})
+    assert denied.success == 0 and "metric_not_allowed" in denied.error
     path.unlink()
     assert reconcile_semantic_artifacts(config).pruned_files == [str(path)]
     assert _node(config, ["Education", "Schools"]) is None
@@ -529,10 +529,9 @@ metrics:
     assert labels == {"margin": "Gross margin", "orders_count": "ON"}
     (field,) = SemanticDatasetRAG(config).list_fields("sales", "orders")
     assert field["display_name"] == "001"
-    page = SemanticTools(config).list_metrics()
+    page = SemanticTools(config).engine_tools().call("list_metrics", {})
     assert page.success == 1, page.error
-    line = next(line for line in page.result.splitlines() if line.startswith("- margin "))
-    label = line.partition("(")[2].partition(")")[0]
+    label = next(line for line in page.result.splitlines() if "margin -- " in line).partition("margin -- ")[2].strip()
     assert label == "Gross margin"
     monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
     for query in (label, " Gross  \n  margin "):
