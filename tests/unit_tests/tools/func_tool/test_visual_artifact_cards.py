@@ -173,3 +173,42 @@ def test_system_prompt_kpi_example_finalizes_with_complete_content_sources(kind)
     assert {b.id for b in blocks} == {"kpi_total_revenue", "kpi_total_orders", "kpi_customers", "kpi_avg_order_value"}
     assert all(b.query_ids == ["kpi_summary"] for b in blocks)
     assert {card["chart_id"] for card in result.registry()} == {b.id for b in blocks}
+
+
+@pytest.mark.parametrize("series", ["Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar"])
+def test_recharts_labels_resolve_import_aliases_and_report_each_unsafe_use(series: str):
+    result = scan(f"""import {{ {series} as Marks, LabelList as Totals, Label }} from "recharts";
+        <Marks label={{<Totals dataKey="total" />}} />
+        <Marks label={{<Label />}} />""")
+    assert len(result.issues) == 2
+    assert "app.jsx:2" in result.issues[0] and "Totals" in result.issues[0]
+    assert "app.jsx:3" in result.issues[1] and "Label" in result.issues[1]
+
+
+def test_recharts_child_labels_custom_content_and_unrelated_props_are_safe():
+    result = scan("""import { Bar, LabelList, Label, XAxis } from 'recharts';
+        // <Bar label={<LabelList />} />
+        const example = '<Bar label={<LabelList />} />';
+        <Bar label={{ position: "top" }}><LabelList dataKey="total" content={<Total />} /></Bar>
+        <Bar label={<Total />} shape={<Custom label={<LabelList />} />} />
+        <Bar label={v => <text>{v.value}</text>} />
+        <XAxis label={<Label value="Month" />} />
+        <Custom label={<LabelList />} />
+        <Bar aria-label={<LabelList />} />""")
+    assert result.issues == []
+
+
+@pytest.mark.parametrize("component", ["Label", "LabelList"])
+def test_recharts_label_content_cannot_render_itself(component: str):
+    result = scan(f"""import {{ Bar, Label, LabelList }} from 'recharts';
+        <Bar><{component} content={{<{component} />}} /></Bar>""")
+    assert len(result.issues) == 1
+    assert "app.jsx:2" in result.issues[0] and "content" in result.issues[0]
+
+
+def test_local_component_with_same_name_does_not_inherit_recharts_rules():
+    result = scan("""import { LabelList } from 'recharts';
+        import { Bar } from './marks';
+        /* import { Bar } from 'recharts'; */
+        <Bar label={<LabelList />} />""")
+    assert result.issues == []

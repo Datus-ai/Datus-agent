@@ -206,6 +206,21 @@ def test_visual_artifact_prompt_tracks_mounted_schema_tools(visual_node_factory,
     assert "**Probe unit conventions too**" in probe
 
 
+def test_visual_artifact_prompt_teaches_a_valid_stacked_label(visual_node_factory):
+    make_node, _, _ = visual_node_factory
+    prompt = make_node(None, "semantic_tools.*")._get_session_system_prompt()
+    examples = re.findall(r"^```jsx\n(.*?)^```", prompt, re.MULTILINE | re.DOTALL)
+    stacked = [source for source in examples if re.search(r"<Bar\b[^>]*>\s*<LabelList\b", source)]
+    assert stacked, "Include a working child LabelList example in both visual prompts"
+    for source in stacked:
+        result = scan_render_cards(
+            {"example": {"rel": "example.jsx", "source": source}},
+            query_exists=lambda _: False,
+            missing_query_hint="an unexpected query",
+        )
+        assert result.issues == []
+
+
 def test_visual_artifact_chart_card_examples_pass_render_validation():
     template = files("datus.prompts").joinpath("prompt_templates", "_visual_artifact_common.j2").read_text()
     examples = [

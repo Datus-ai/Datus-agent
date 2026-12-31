@@ -31,6 +31,7 @@ template vs a saved result) and how to say so.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Set
 
@@ -133,10 +134,8 @@ class CardAttributes:
     source_error: str | None = None
 
 
-def parse_card_attributes(attrs: str) -> CardAttributes:
-    """Read top-level literal props and queryIds arrays, never executing JSX."""
-    values: dict[str, str] = {}
-    duplicates: set[str] = set()
+def _jsx_attributes(attrs: str) -> Iterator[tuple[str, str, int]]:
+    """Yield each top-level prop's name, raw value and name offset."""
     i = 0
     while i < len(attrs):
         name_match = _ATTR_NAME_RE.match(attrs, i)
@@ -173,9 +172,17 @@ def parse_card_attributes(attrs: str) -> CardAttributes:
         else:
             while i < len(attrs) and not attrs[i].isspace():
                 i += 1
+        yield name, attrs[start:i], name_match.start()
+
+
+def parse_card_attributes(attrs: str) -> CardAttributes:
+    """Read top-level literal props and queryIds arrays, never executing JSX."""
+    values: dict[str, str] = {}
+    duplicates: set[str] = set()
+    for name, value, _ in _jsx_attributes(attrs):
         if name in values:
             duplicates.add(name)
-        values[name] = attrs[start:i]
+        values[name] = value
 
     result = CardAttributes(
         literals={name: value[1:-1] for name, value in values.items() if value.startswith(("'", '"'))},
@@ -201,6 +208,67 @@ def parse_card_attributes(attrs: str) -> CardAttributes:
         # Forwarding and computed arrays remain legal but statically partial.
         result.dynamic_sources = True
     return result
+
+
+# These series use LabelListFromLabelProp in Recharts 3.8.1. Axes and Pie
+# handle JSX labels differently and may legitimately take a Label element.
+_RECHARTS_SERIES = {"Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar"}
+_RECHARTS_LABELS = {"Label", "LabelList"}
+_RECHARTS_IMPORT = re.compile(r"""\bimport\s*(?:\{([^{}]*)\}|\*\s+as\s+([\w$]+))\s*from\s*['"]recharts['"]""")
+_JSX_COMPONENT = r"([\w$]+(?:\.[\w$]+)?)(?=[\s/>])"
+_COMPONENT_START = re.compile(r"<" + _JSX_COMPONENT)
+_OPEN_PROPS = re.compile(_JSX_ATTR_BLOCK, re.VERBOSE | re.DOTALL)
+_LABEL_ELEMENT = re.compile(r"\{\s*(?:\(\s*)*<" + _JSX_COMPONENT)
+
+
+def _recharts_bindings(source: str, non_code: list[tuple[int, int]]) -> dict[str, str]:
+    """Resolve direct imports only. Local components can have different label semantics."""
+    bindings: dict[str, str] = {}
+    for match in _RECHARTS_IMPORT.finditer(source):
+        if any(start <= match.start() < end for start, end in non_code):
+            continue
+        names, namespace = match.groups()
+        if namespace:
+            bindings.update({f"{namespace}.{name}": name for name in _RECHARTS_SERIES | _RECHARTS_LABELS})
+        else:
+            for spec in JS_NON_CODE_RE.sub(" ", names).split(","):
+                parts = spec.split()
+                if parts:
+                    bindings[parts[-1]] = parts[0]
+
+    return bindings
+
+
+def _recharts_label_issues(rel: str, source: str, non_code: list[tuple[int, int]]) -> Iterator[str]:
+    """Recharts clones a JSX label with its own content prop. A built-in label then renders itself forever."""
+    bindings = _recharts_bindings(source, non_code)
+    if _RECHARTS_LABELS.isdisjoint(bindings.values()):
+        return
+
+    for tag in _COMPONENT_START.finditer(source):
+        owner = tag[1]
+        component = bindings.get(owner)
+        if component not in _RECHARTS_SERIES and component not in _RECHARTS_LABELS:
+            continue
+        attrs = _OPEN_PROPS.match(source, tag.end())
+        if not attrs or any(start <= tag.start() < end for start, end in non_code):
+            continue
+
+        prop = "label" if component in _RECHARTS_SERIES else "content"
+        for name, value, offset in _jsx_attributes(attrs[1]):
+            if name != prop:
+                continue
+            element = _LABEL_ELEMENT.match(value)
+            if not element or bindings.get(element[1]) not in _RECHARTS_LABELS:
+                continue
+
+            line = source.count("\n", 0, attrs.start(1) + offset) + 1
+            fix = (
+                f"Remove that prop and use a LabelList child of <{owner}> with the same label settings."
+                if prop == "label"
+                else "Remove content or pass a custom SVG renderer."
+            )
+            yield f"render/{rel}:{line}: <{owner}> recursively renders <{element[1]}> through its {prop} prop. {fix}"
 
 
 def _collect_query_ids(
@@ -301,6 +369,7 @@ def scan_render_cards(
         rel = mod["rel"]
         source = mod["source"]
         non_code = [(m.start(), m.end()) for m in JS_NON_CODE_RE.finditer(source)]
+        result.issues.extend(_recharts_label_issues(rel, source, non_code))
 
         # ---- <ChartCard ... > opening tags — required props + enums.
         for cc_match in CHART_CARD_OPEN_RE.finditer(source):
