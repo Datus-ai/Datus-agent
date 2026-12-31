@@ -6,6 +6,7 @@ for the actual agentic loop execution. Session management methods
 read from disk each time (no in-memory state).
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -536,8 +537,21 @@ class ChatService:
     ) -> Result[CompactSessionData]:
         """Compact a session by loading it into a temporary node and running compaction."""
         session_id = request.session_id
+        registry = self._task_manager
+        if registry is not None and not registry.try_begin_compaction(session_id, user_id):
+            return Result[CompactSessionData](success=False, errorCode="SESSION_BUSY", errorMessage="Session is busy")
+
         node = None
+        rewritten = False
         try:
+            manager = SessionManager(
+                session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
+            )
+            if not await asyncio.to_thread(manager.get_max_message_id, session_id):
+                return Result[CompactSessionData](
+                    success=False, errorCode="SESSION_EMPTY", errorMessage="No messages to compact"
+                )
+
             # Create a temporary ChatAgenticNode to load the session
             node = ChatAgenticNode(
                 node_id=session_id,
@@ -566,6 +580,7 @@ class ChatService:
                     data=CompactSessionData(session_id=session_id, success=False, error="Compact failed"),
                 )
 
+            rewritten = True
             return Result[CompactSessionData](
                 success=True,
                 data=CompactSessionData(session_id=session_id, success=True),
@@ -576,8 +591,12 @@ class ChatService:
             return Result[CompactSessionData](success=False, errorCode="SESSION_COMPACT_ERROR", errorMessage=str(e))
 
         finally:
-            if node is not None:
-                await drain_cleanup(node.aclose(), logger=logger, message="Failed to close compaction node")
+            try:
+                if node is not None:
+                    await drain_cleanup(node.aclose(), logger=logger, message="Failed to close compaction node")
+            finally:
+                if registry is not None:
+                    registry.end_compaction(session_id, rewritten=rewritten)
 
     def get_history(
         self,

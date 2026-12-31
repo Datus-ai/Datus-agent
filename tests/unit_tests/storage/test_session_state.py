@@ -122,6 +122,7 @@ class TestContextStateRoundTrip:
         assert data == {
             "context_state": {
                 "last_call_input_tokens": 10,
+                "context_length": 0,
                 "last_call_output_tokens": 4,
                 "last_call_response_index": 2,
                 "last_call_model": "gpt-4o",
