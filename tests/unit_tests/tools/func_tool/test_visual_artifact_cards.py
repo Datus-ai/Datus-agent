@@ -180,8 +180,8 @@ def test_system_prompt_kpi_example_finalizes_with_complete_content_sources(kind)
 )
 def test_recharts_labels_resolve_import_aliases_and_report_each_unsafe_use(series: str):
     result = scan(f"""import {{ {series} as Marks, LabelList as Totals, Label }} from "recharts";
-        <Marks label={{<Totals dataKey="total" />}} />
-        <Marks label={{<Label />}} />""")
+        <><Marks label={{<Totals dataKey="total" />}} />
+        <Marks label={{<Label />}} /></>""")
     assert len(result.issues) == 2
     assert "app.jsx:2" in result.issues[0] and "Totals" in result.issues[0]
     assert "app.jsx:3" in result.issues[1] and "Label" in result.issues[1]
@@ -191,12 +191,12 @@ def test_recharts_child_labels_custom_content_and_unrelated_props_are_safe():
     result = scan("""import { Bar, LabelList, Label, XAxis } from 'recharts';
         // <Bar label={<LabelList />} />
         const example = '<Bar label={<LabelList />} />';
-        <Bar label={{ position: "top" }}><LabelList dataKey="total" content={<Total />} /></Bar>
+        <><Bar label={{ position: "top" }}><LabelList dataKey="total" content={<Total />} /></Bar>
         <Bar label={<Total />} shape={<Custom label={<LabelList />} />} />
         <Bar label={v => <text>{v.value}</text>} />
         <XAxis label={<Label value="Month" />} />
         <Custom label={<LabelList />} />
-        <Bar aria-label={<LabelList />} />""")
+        <Bar aria-label={<LabelList />} /></>""")
     assert result.issues == []
 
 
@@ -214,3 +214,78 @@ def test_local_component_with_same_name_does_not_inherit_recharts_rules():
         /* import { Bar } from 'recharts'; */
         <Bar label={<LabelList />} />""")
     assert result.issues == []
+
+
+def test_treemap_repair_disables_default_labels_only_for_treemap():
+    result = scan("""import { Treemap as Tiles, Bar, LabelList } from 'recharts';
+        <><Tiles label={<LabelList />} /><Bar label={<LabelList />} /></>""")
+    tiles, bar = result.issues
+    assert "label={false}" in tiles and "LabelList child" in tiles
+    assert "Remove that prop" in bar and "LabelList child" in bar
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "/* total */ <LabelList />",
+        " ( /* total */ ( // comment\n <LabelList /> ))",
+        "<LabelList formatter={v => { if (v) { return {text: v}.text; } }} />",
+        "<LabelList><text>Today's totals</text></LabelList>",
+    ],
+)
+def test_recharts_literal_labels_allow_comments_and_nested_jsx(expression: str):
+    result = scan(f"""import {{ Bar, LabelList }} from 'recharts';
+        <Bar label={{{expression}}} />""")
+    assert len(result.issues) == 1 and "app.jsx:2" in result.issues[0]
+
+
+def test_recharts_distinguishes_jsx_text_from_javascript_strings_and_comments():
+    result = scan("""import { Bar, LabelList } from 'recharts';
+        <section>Today's results
+          <Bar label={<LabelList dataKey='total' />} />
+          {/* <Bar label={<LabelList />} /> */}
+          {"<Bar label={<LabelList />} />"}
+        </section>""")
+    assert len(result.issues) == 1 and "app.jsx:3" in result.issues[0]
+
+
+def test_recharts_import_comments_are_trivia_but_quoted_and_commented_imports_do_not_bind():
+    result = scan("""import /* a */ {Bar as B, LabelList} /* b */ from /* c */ 'recharts';
+        import * /* d */ as R // e
+          from "recharts";
+        // import {Area} from 'recharts';
+        const sample = "import {Line} from 'recharts'";
+        <><B label={<LabelList />} /><R.Bar label={<R.Label />} />
+          <Area label={<LabelList />} /><Line label={<LabelList />} /></>""")
+    assert len(result.issues) == 2
+    assert "<B>" in result.issues[0] and "<R.Bar>" in result.issues[1]
+
+
+@pytest.mark.parametrize(
+    "local",
+    [
+        "function Draw({ Bar }) { return <Bar label={<LabelList />} />; }",
+        "const draw = LabelList => <Bar label={<LabelList />} />;",
+        "const draw = ({ widgets: { Custom: Bar = fallback } }) => <Bar label={<LabelList />} />;",
+        "if (ready) { const Bar = Local; render(<Bar label={<LabelList />} />); }",
+        "function Draw() { if (ready) { var Bar = Local; } return <Bar label={<LabelList />} />; }",
+        "function Draw() { return <Bar label={<LabelList />} />; function Bar() {} }",
+        "const draw = function Bar() { return <Bar label={<LabelList />} />; };",
+        "const draw = R => <R.Bar label={<R.LabelList />} />;",
+        "try {} catch (LabelList) { render(<Bar label={<LabelList />} />); }",
+        "for (const Bar of bars) { render(<Bar label={<LabelList />} />); }",
+    ],
+)
+def test_recharts_respects_local_bindings_without_hiding_the_outer_import(local: str):
+    result = scan(f"""import {{ Bar, LabelList }} from 'recharts';
+        import * as R from 'recharts';
+        {local}
+        const outer = <Bar label={{<LabelList />}} />;""")
+    assert len(result.issues) == 1 and "app.jsx:4" in result.issues[0]
+
+
+def test_recharts_ignores_computed_labels_even_when_expression_starts_with_jsx():
+    assert not scan("""import { Bar, LabelList } from 'recharts';
+        <><Bar label={<LabelList /> && Custom} />
+          <Bar label={show ? <LabelList /> : null} />
+          <Bar label={() => <LabelList />} /></>""").issues

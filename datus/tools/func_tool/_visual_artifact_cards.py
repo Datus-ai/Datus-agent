@@ -35,6 +35,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Set
 
+import tree_sitter_javascript
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
+
 from datus.schemas.gen_visual_report_models import extract_query_slug
 
 # ``<ChartCard ... >`` opening tag, including the self-closing form
@@ -134,8 +137,10 @@ class CardAttributes:
     source_error: str | None = None
 
 
-def _jsx_attributes(attrs: str) -> Iterator[tuple[str, str, int]]:
-    """Yield each top-level prop's name, raw value and name offset."""
+def parse_card_attributes(attrs: str) -> CardAttributes:
+    """Read top-level literal props and queryIds arrays, never executing JSX."""
+    values: dict[str, str] = {}
+    duplicates: set[str] = set()
     i = 0
     while i < len(attrs):
         name_match = _ATTR_NAME_RE.match(attrs, i)
@@ -172,17 +177,9 @@ def _jsx_attributes(attrs: str) -> Iterator[tuple[str, str, int]]:
         else:
             while i < len(attrs) and not attrs[i].isspace():
                 i += 1
-        yield name, attrs[start:i], name_match.start()
-
-
-def parse_card_attributes(attrs: str) -> CardAttributes:
-    """Read top-level literal props and queryIds arrays, never executing JSX."""
-    values: dict[str, str] = {}
-    duplicates: set[str] = set()
-    for name, value, _ in _jsx_attributes(attrs):
         if name in values:
             duplicates.add(name)
-        values[name] = value
+        values[name] = attrs[start:i]
 
     result = CardAttributes(
         literals={name: value[1:-1] for name, value in values.items() if value.startswith(("'", '"'))},
@@ -214,61 +211,143 @@ def parse_card_attributes(attrs: str) -> CardAttributes:
 # handle JSX labels differently and may legitimately take a Label element.
 _RECHARTS_SERIES = {"Bar", "Line", "Area", "Scatter", "Funnel", "Radar", "RadialBar", "Treemap", "Sankey"}
 _RECHARTS_LABELS = {"Label", "LabelList"}
-_RECHARTS_IMPORT = re.compile(r"""\bimport\s*(?:\{([^{}]*)\}|\*\s+as\s+([\w$]+))\s*from\s*['"]recharts['"]""")
-_JSX_COMPONENT = r"([\w$]+(?:\.[\w$]+)?)(?=[\s/>])"
-_COMPONENT_START = re.compile(r"<" + _JSX_COMPONENT)
-_OPEN_PROPS = re.compile(_JSX_ATTR_BLOCK, re.VERBOSE | re.DOTALL)
-_LABEL_ELEMENT = re.compile(r"\{\s*(?:\(\s*)*<" + _JSX_COMPONENT)
+_JAVASCRIPT = Language(tree_sitter_javascript.language())
+_RECHARTS_QUERY = Query(
+    _JAVASCRIPT,
+    """
+    (import_statement
+      (import_clause [(namespace_import (identifier) @namespace)
+                      (named_imports (import_specifier) @specifier)])
+      source: (string (string_fragment) @module)
+      (#eq? @module "recharts"))
+    (jsx_attribute (property_identifier) @prop (jsx_expression) @expression
+      (#any-of? @prop "label" "content"))
+
+    (formal_parameters) @own
+    (arrow_function parameter: (identifier) @own)
+    (catch_clause parameter: (_) @own)
+    (function_expression name: (identifier) @own)
+    (generator_function name: (identifier) @own)
+    (class name: (identifier) @own)
+    (for_in_statement kind: ["const" "let"] left: (_) @own)
+
+    (function_declaration name: (identifier) @local)
+    (generator_function_declaration name: (identifier) @local)
+    (class_declaration name: (identifier) @local)
+    (lexical_declaration (variable_declarator name: (_) @local))
+    (variable_declaration (variable_declarator name: (_) @var))
+    (for_in_statement kind: "var" left: (_) @var)
+    """,
+)
+_FUNCTION_SCOPES = {
+    "function_declaration",
+    "function_expression",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+}
+_BLOCK_SCOPES = {"statement_block", "switch_body", "for_statement", "for_in_statement"}
 
 
-def _recharts_bindings(source: str, non_code: list[tuple[int, int]]) -> dict[str, str]:
-    """Resolve direct imports only. Local components can have different label semantics."""
+def _binding_names(pattern: Node) -> Iterator[str]:
+    """Only the binding side of destructuring and defaults declares names."""
+    pending = [pattern]
+    while pending:
+        node = pending.pop()
+        if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            yield node.text.decode()
+        elif node.type in {"formal_parameters", "object_pattern", "array_pattern", "rest_pattern"}:
+            pending.extend(node.named_children)
+        elif node.type in {"pair_pattern", "assignment_pattern", "object_assignment_pattern"}:
+            field = "value" if node.type == "pair_pattern" else "left"
+            if binding := node.child_by_field_name(field):
+                pending.append(binding)
+
+
+def _local_bindings(nodes: dict[str, list[Node]]) -> dict[Node, set[str]]:
+    """Collect declarations before checking uses so order within a scope does not matter."""
+    scopes: dict[Node, set[str]] = {}
+    for binding in nodes.get("own", []):
+        scopes.setdefault(binding.parent, set()).update(_binding_names(binding))
+
+    # let/const and declarations bind in the enclosing block. var binds in the
+    # whole function body, but not in its parameter defaults.
+    for kind in ("local", "var"):
+        for binding in nodes.get(kind, []):
+            scope = binding.parent.parent
+            while scope and scope.parent:
+                if kind == "local" and scope.type in _BLOCK_SCOPES:
+                    break
+                if scope.type == "statement_block" and scope.parent.type in _FUNCTION_SCOPES:
+                    break
+                scope = scope.parent
+            if scope and scope.parent:
+                scopes.setdefault(scope, set()).update(_binding_names(binding))
+    return scopes
+
+
+def _literal_element_name(expr: Node) -> Node | None:
+    while expr.type in {"jsx_expression", "parenthesized_expression"}:
+        children = [child for child in expr.named_children if not child.is_extra]
+        if len(children) != 1:
+            return None
+        expr = children[0]
+    if expr.type == "jsx_element":
+        expr = expr.child_by_field_name("open_tag")
+    if expr and expr.type in {"jsx_self_closing_element", "jsx_opening_element"}:
+        return expr.child_by_field_name("name")
+    return None
+
+
+def _recharts_label_issues(rel: str, source: str) -> Iterator[str]:
+    """Resolve direct imports and literal JSX without evaluating the artifact."""
+    if "recharts" not in source or "Label" not in source:
+        return
+
+    tree = Parser(_JAVASCRIPT).parse(source.encode())
+    nodes = QueryCursor(_RECHARTS_QUERY).captures(tree.root_node)
     bindings: dict[str, str] = {}
-    for match in _RECHARTS_IMPORT.finditer(source):
-        if any(start <= match.start() < end for start, end in non_code):
-            continue
-        names, namespace = match.groups()
-        if namespace:
-            bindings.update({f"{namespace}.{name}": name for name in _RECHARTS_SERIES | _RECHARTS_LABELS})
-        else:
-            for spec in JS_NON_CODE_RE.sub(" ", names).split(","):
-                parts = spec.split()
-                if parts:
-                    bindings[parts[-1]] = parts[0]
-
-    return bindings
-
-
-def _recharts_label_issues(rel: str, source: str, non_code: list[tuple[int, int]]) -> Iterator[str]:
-    """Recharts clones a JSX label with its own content prop. A built-in label then renders itself forever."""
-    bindings = _recharts_bindings(source, non_code)
+    for spec in nodes.get("specifier", []):
+        name = spec.child_by_field_name("name")
+        alias = spec.child_by_field_name("alias") or name
+        bindings[alias.text.decode()] = name.text.decode()
+    for namespace in nodes.get("namespace", []):
+        prefix = namespace.text.decode()
+        bindings.update({f"{prefix}.{name}": name for name in _RECHARTS_SERIES | _RECHARTS_LABELS})
     if _RECHARTS_LABELS.isdisjoint(bindings.values()):
         return
 
-    for tag in _COMPONENT_START.finditer(source):
-        owner = tag[1]
+    scopes = _local_bindings(nodes)
+    for expr in sorted(nodes.get("expression", []), key=lambda node: node.start_byte):
+        attr = expr.parent
+        tag = attr.parent.child_by_field_name("name")
+        element = _literal_element_name(expr)
+        if not tag or not element:
+            continue
+        owner, label = tag.text.decode(), element.text.decode()
         component = bindings.get(owner)
-        if component not in _RECHARTS_SERIES and component not in _RECHARTS_LABELS:
+        prop = attr.named_child(0).text.decode()
+        if component not in (_RECHARTS_SERIES if prop == "label" else _RECHARTS_LABELS):
             continue
-        attrs = _OPEN_PROPS.match(source, tag.end())
-        if not attrs or any(start <= tag.start() < end for start, end in non_code):
+        if bindings.get(label) not in _RECHARTS_LABELS:
             continue
 
-        prop = "label" if component in _RECHARTS_SERIES else "content"
-        for name, value, offset in _jsx_attributes(attrs[1]):
-            if name != prop:
-                continue
-            element = _LABEL_ELEMENT.match(value)
-            if not element or bindings.get(element[1]) not in _RECHARTS_LABELS:
-                continue
+        roots = {owner.split(".")[0], label.split(".")[0]}
+        scope = attr.parent
+        while scope and roots.isdisjoint(scopes.get(scope, ())):
+            scope = scope.parent
+        if scope:
+            continue
 
-            line = source.count("\n", 0, attrs.start(1) + offset) + 1
-            fix = (
-                f"Remove that prop and use a LabelList child of <{owner}> with the same label settings."
-                if prop == "label"
-                else "Remove content or pass a custom SVG renderer."
-            )
-            yield f"render/{rel}:{line}: <{owner}> recursively renders <{element[1]}> through its {prop} prop. {fix}"
+        if component == "Treemap":
+            fix = f"Set label={{false}} and use a LabelList child of <{owner}> with the same label settings."
+        elif prop == "label":
+            fix = f"Remove that prop and use a LabelList child of <{owner}> with the same label settings."
+        else:
+            fix = "Remove content or pass a custom SVG renderer."
+        line = attr.start_point.row + 1
+        yield f"render/{rel}:{line}: <{owner}> recursively renders <{label}> through its {prop} prop. {fix}"
 
 
 def _collect_query_ids(
@@ -369,7 +448,7 @@ def scan_render_cards(
         rel = mod["rel"]
         source = mod["source"]
         non_code = [(m.start(), m.end()) for m in JS_NON_CODE_RE.finditer(source)]
-        result.issues.extend(_recharts_label_issues(rel, source, non_code))
+        result.issues.extend(_recharts_label_issues(rel, source))
 
         # ---- <ChartCard ... > opening tags — required props + enums.
         for cc_match in CHART_CARD_OPEN_RE.finditer(source):
