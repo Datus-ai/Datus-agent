@@ -322,3 +322,51 @@ def test_dashboard_render_guidance_and_canonical_jsx_use_source_neutral_hook(das
         "recommends useQuery": True,
         "legacy hook references outside compatibility notes": 0,
     }
+
+
+def test_dashboard_monthly_reuse_example(dashboard_prompt):
+    import shutil
+    import subprocess
+
+    example = re.search(r"```js\n(function monthlyTrend\(.*?\n})\n```", dashboard_prompt, re.S)
+    assert example, "The generated dashboard instructions need a runnable monthly reuse example"
+    if not shutil.which("node"):
+        pytest.skip("Node is required to execute the render example")
+    subprocess.run(
+        ["node", "-"],
+        check=True,
+        input=example[1]
+        + """
+const assert = require('node:assert/strict');
+const rows = Array.from({length: 24}, (_, i) => ({
+  month: new Date(Date.UTC(2024, i, 1)).toISOString().slice(0, 7), value: i
+})).reverse();
+const snapshot = JSON.stringify(rows);
+const query = {data: {rows, row_count: 24, columns: ['month', 'value']}};
+const view = monthlyTrend(query, null);
+assert.equal(view.row_count, 12);
+assert.equal(view.columns, query.data.columns);
+assert.equal(query.data.row_count, 24);
+assert.equal(monthlyTrend({...query, isLoading:true}, null), undefined);
+assert.equal(monthlyTrend({...query, errorMessage:'denied'}, null), undefined);
+assert.equal(monthlyTrend({data:{rows:[]}}, null), undefined);
+assert.equal(monthlyTrend(query, '2024-11'), null);
+const refreshed = {data:{rows:rows.map(r => ({...r, value:0}))}};
+assert.equal(monthlyTrend(refreshed, null).rows[11].value, 0);
+const latest = view.rows;
+assert.deepEqual(latest.map(r => r.value), [12,13,14,15,16,17,18,19,20,21,22,23]);
+const dates = rows.map(r => ({...r, month:r.month+'-01'}));
+assert.deepEqual(rollingYear(dates, '2025-12-01'), dates.slice(0,12).reverse());
+assert.equal(rollingYear(dates, '2024-12')[0].value, 0);
+assert.equal(rollingYear(dates, '2024-12-15'), null);
+assert.equal(rollingYear([...dates,rows[0]], null), null);
+assert.equal(rollingYear(rows, '2024-12')[0].value, 0);
+assert.equal(rollingYear(rows, '2024-11'), null);
+assert.equal(rollingYear(rows, '2026-01'), null);
+assert.equal(rollingYear(rows.filter(r => r.value !== 16), null), null);
+assert.equal(rollingYear([...rows, rows[0]], null), null);
+assert.equal(rollingYear([], null), null);
+assert.equal(JSON.stringify(rows), snapshot);
+""",
+        text=True,
+    )

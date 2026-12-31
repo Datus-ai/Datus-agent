@@ -163,7 +163,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
    - Only fall back to raw SQL when no metric or reference SQL fits. {% if can_list_tables %}Discover fallback tables with `list_tables`. {% endif %}{% if can_describe_table %}Inspect the schema with `describe_table`. {% endif %}Record the gap in `save_query_template`'s `fallback_reason` argument and pass the inspected `candidate_metrics` as `{path, name}` entries (`[]` if discovery found none).
    When the user pointed at reference dashboards, also `read_file` their `render/*.jsx` and `queries/<slug>.sql.j2` files for inspiration.
 6. **Probe** — Use `execute_sql` to size the data at typical filter values and discover the enumerations you'll need to populate filter dropdowns. **Probe unit conventions too** for any money / ratio / duration column without an explicit unit-suffix in its name — see the "Unit conventions" section below for the contract; when the value range doesn't disambiguate, `ask_user` rather than silently picking a convention.
-7. **Save query templates** — for each chart / table / KPI you intend to render, use `save_metric_query_template` for a matching metric or `save_query_template({{ save_slug_arg }}name, sql_template, sample_params, goal, hypothesis, uses?, fallback_reason?, candidate_metrics?)` for a justified SQL fallback with a semantic English slug (`revenue_by_region`, `top_products_by_segment`, `cohort_retention`). Aim for 4–8 templates per dashboard. Choose representative `sample_params` and prefer a non-empty preview when representative rows exist. A valid zero-row trial still returns column metadata, so handle the empty state in the render code.
+7. **Save query templates** — plan one live source per distinct data need. Share one result across a selector and charts when it fully covers their needs. Use `save_metric_query_template` for a matching metric or `save_query_template({{ save_slug_arg }}name, sql_template, sample_params, goal, hypothesis, uses?, fallback_reason?, candidate_metrics?)` for a justified SQL fallback with a semantic English slug (`revenue_by_region`, `top_products_by_segment`, `cohort_retention`). Aim for 4–8 templates per dashboard. Choose representative `sample_params` and prefer a non-empty preview when representative rows exist. A valid zero-row trial still returns column metadata, so handle the empty state in the render code.
    - **If a panel maps to a defined metric** (from step 5), do **not** re-derive the calculation from raw tables. Call `save_metric_query_template` with the discovered metric identity, supported dimensions/filters and typed value bindings. It executes a trial, captures the definition, and records metric attribution automatically. Never copy dry-run SQL into a handwritten template for this case.
    - Reference SQL you adapted goes in `uses.reference_sql` as `{path, name}` entries. Leave `uses` empty for pure ad-hoc templates.
    - Use ad-hoc raw SQL only when no metric matches.
@@ -275,7 +275,59 @@ Rules of thumb:
 - **Use the template's declared `params` keys.** Include every required key. The runtime checks value types at fetch time.
 - For a saved template with `params: []`, both `useQuery('queries/filter_options')` and `useQuery('queries/filter_options', {})` are valid.
 - **Keep `params` referentially stable** when possible — pass primitive scalars (strings, numbers, booleans) or arrays built with `useMemo` so the hook doesn't re-fetch on every render. The bundled hook does a JSON-stringify equality check before re-firing, so identical-value re-renders are free.
-- **Filter state lives in `app.jsx`** (or a top-level component). Pass it down via props or `React.createContext`. Don't duplicate filter state across multiple components — when the user picks a new period, every chart re-fetches from one canonical source of truth.
+- **Filter state lives in `app.jsx`** (or a top-level component). Pass it down via props or `React.createContext`. Don't duplicate filter state across multiple components — when the user picks a new period, derive covered views from the current result and re-fetch only when the required data changes.
+
+### Monthly selectors and rolling trends
+
+Keep monthly grouping, every available month option, and the latest available month as the default.
+If a selector already reads 24 monthly values for the same metric as a 12-month trend, call
+`useQuery` once in their common parent. Keep the values and derive the trend from that response.
+Avoid a second request for the same 12 values. Keep unrelated metrics independent.
+
+Reuse only the current successful, untruncated result for the same datasource, metric definition,
+grain, dimensions, filters and permissions. Never persist rows across refreshes or identity changes.
+When source filters or permissions change, invalidate the old result and wait for the new query. Show loading,
+error (including access denial) and empty states before deriving a trend. Never use stale rows as fallback.
+
+For one row per month, adapt `row.month` to the actual time column. Normalize month keys
+(`YYYY-MM` or `YYYY-MM-01`) without local time conversion. Keep original rows for export, including
+zero and null values. Pass null for the latest available month.
+
+```js
+function monthlyTrend(query, selected) {
+  const rows = query.data?.rows ?? [];
+  if (query.isLoading || query.errorMessage || !rows.length) return undefined;
+  const windowRows = rollingYear(rows, selected);
+  return windowRows && { ...query.data, rows: windowRows, row_count: windowRows.length };
+}
+
+function rollingYear(rows, selected) {
+  const monthKey = value => /^([0-9]{4}-(?:0[1-9]|1[0-2]))(?:-01)?$/.exec(value)?.[1];
+  const byMonth = new Map();
+  for (const row of rows) {
+    const key = monthKey(row.month);
+    if (!key || byMonth.has(key)) return null;
+    byMonth.set(key, row);
+  }
+  const end = selected == null ? [...byMonth.keys()].sort().pop() : monthKey(selected);
+  if (!byMonth.has(end)) return null;
+  const [year, month] = end.split('-').map(Number);
+  const result = [];
+  for (let i = 11; i >= 0; i--) {
+    const key = new Date(Date.UTC(year, month - 1 - i, 1)).toISOString().slice(0, 7);
+    if (!byMonth.has(key)) return null;
+    result.push(byMonth.get(key));
+  }
+  return result;
+}
+```
+
+Call `monthlyTrend` with the current selector hook result and selected month. For `undefined`,
+render the selector's loading, error or empty state. For a covered chart use its returned data
+and the selector's literal sqlId for export. Only for `null` (a gap or missing range), mount a separate
+child component with its own unconditional top-level `useQuery` for the saved, parameterized trend.
+Give that chart its actual literal sqlId. Do not issue the fallback query on covered renders.
+Never fill missing months with invented values or silently shift the selected window.
 
 ## Filter UI
 
