@@ -14,9 +14,11 @@ import os
 import re
 import threading
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Optional
 
 import yaml
@@ -553,6 +555,32 @@ class _ImpersonationEngine:
         return query
 
 
+def _all_metrics(engine: Any) -> list[dict[str, Any]]:
+    """Internal routing and projection need even non-discoverable metrics."""
+    try:
+        return engine.metrics(include_hidden=True)
+    except TypeError:  # Older bindings accept no keyword arguments.
+        return engine.metrics()
+
+
+def _metric_routes(engine: Any) -> tuple[Mapping[str, Any], ...]:
+    """Keep only the immutable fields used by routing, artifact binding and filters."""
+    return tuple(
+        MappingProxyType(
+            {
+                "name": row.get("name"),
+                "datasets": tuple(row.get("datasets") or ()),
+                "window_family": row.get("window_family"),
+                "derive_base": row.get("derive_base"),
+                "derive_members": tuple(
+                    MappingProxyType({"metric": member["metric"]}) for member in row.get("derive_members") or ()
+                ),
+            }
+        )
+        for row in _all_metrics(engine)
+    )
+
+
 class EngineHandle:
     """One engine per model file, rebuilt when its file inputs change.
 
@@ -567,6 +595,7 @@ class EngineHandle:
         self._config = config
         self._lock = threading.Lock()
         self._engine: Optional[Any] = None
+        self._routes: tuple[Mapping[str, Any], ...] | None = None
         self._model_signature: Optional[tuple] = None
         self._load_error: Optional[SemanticCoreException] = None
 
@@ -674,6 +703,17 @@ class EngineHandle:
             return _ImpersonationEngine(engine, config)
         return engine
 
+    def metric_routes(self, engine: Any) -> tuple[Mapping[str, Any], ...]:
+        """Single-flight enumeration for this exact engine, never a request or policy."""
+        native = engine._engine if isinstance(engine, _ImpersonationEngine) else engine
+        with self._lock:
+            if native is self._engine:
+                if self._routes is None:
+                    self._routes = _metric_routes(native)
+                return self._routes
+        # A reload raced with this request. Its old engine still owns its query.
+        return _metric_routes(native)
+
     def _get_locked(self, model_file: str) -> Any:
         config = self._config
 
@@ -712,11 +752,13 @@ class EngineHandle:
                     cause = error.__cause__
                     if isinstance(cause, OSError) or getattr(cause, "code", None) in {"io", "internal"}:
                         raise error
+                self._routes = None
                 self._engine, self._load_error, self._model_signature = engine, error, before
                 if error is not None:
                     raise error
                 return engine
             self._engine = None
+            self._routes = None
             self._model_signature = None
             raise SemanticCoreException(f"model inputs changed repeatedly while loading {model_file!r}; retry")
 

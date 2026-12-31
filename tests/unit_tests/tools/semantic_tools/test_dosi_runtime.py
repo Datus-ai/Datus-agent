@@ -2053,20 +2053,9 @@ def test_artifact_metric_binding_uses_one_catalog_snapshot(make_runtime, model_f
 
     updated = tmp_path / "updated.yaml"
     updated.write_text("# A later registry snapshot\n", encoding="utf-8")
+    original = make_runtime(connection="original")._handle_for_metric("revenue")
     snapshots = [
-        (
-            (
-                (
-                    str(model_file),
-                    SimpleNamespace(
-                        profile_name="original",
-                        get=lambda: SimpleNamespace(metrics=lambda: [{"name": "revenue", "datasets": ["orders"]}]),
-                    ),
-                ),
-            ),
-            {"revenue": str(model_file)},
-            {},
-        ),
+        (((str(model_file), original),), {"revenue": str(model_file)}, {}),
         (((str(updated), SimpleNamespace(profile_name="updated")),), {"revenue": str(updated)}, {}),
     ]
     runtime = make_runtime()
@@ -2158,3 +2147,67 @@ async def test_execution_failure_preserves_cancellation_diagnostics(make_runtime
     with pytest.raises(SemanticCoreException) as caught:
         await make_runtime().query_metrics(metrics=["order_count"])
     assert caught.value.execution_info == info
+
+
+@pytest.mark.asyncio
+async def test_dashboard_compiles_share_routes_but_not_policy(make_runtime, monkeypatch):
+    from datus.tools.semantic_tools.dosi import engine as engines
+
+    enumerated, policies = [], []
+    original = engines._all_metrics
+    compile_sql = FakeEngine.compile
+
+    def counted(engine):
+        enumerated.append(engine)
+        return original(engine)
+
+    def protected(self, *args, policy, policy_required, **kwargs):
+        assert policy_required
+        policies.append(policy)
+        return compile_sql(self, *args, **kwargs)
+
+    monkeypatch.setattr(engines, "_all_metrics", counted)
+    monkeypatch.setattr(FakeEngine, "compile", protected)
+
+    async def run(index):
+        runtime = make_runtime()
+        runtime._read_policy_provider = lambda: index
+        result = await runtime.query_metrics(["revenue"], dry_run=True, where="orders.status <> 'void'")
+        return result.metadata["sql"]
+
+    results = await asyncio.gather(*(run(i) for i in range(23)))
+    assert len(set(results)) == 1
+    assert sorted(policies) == list(range(23))
+    assert enumerated == [FakeEngine.instances[0]]
+    assert len(FakeEngine.instances) == 1
+    other = make_runtime(datasource="other")
+    other.artifact_metric_binding("revenue")
+    assert len(enumerated) == 2
+
+
+def test_metric_routes_reload_and_late_reader(make_runtime, model_file, monkeypatch):
+    runtime = make_runtime()
+    handle = runtime._handle_for_metric("revenue")
+    old = handle.get()
+    binding = runtime.artifact_metric_binding("revenue")
+    binding["datasets"].clear()
+    assert runtime.artifact_metric_binding("revenue")["datasets"] == ["orders"]
+    model_file.write_text(model_file.read_text() + "# update\n")
+    new = handle.get()
+    assert new is not old
+    monkeypatch.setattr(new, "metrics", lambda *, include_hidden: [{"name": "hidden"}] if include_hidden else [])
+    current = handle.metric_routes(new)
+    assert [route["name"] for route in current] == ["hidden"]
+    assert any(row["name"] == "revenue" for row in handle.metric_routes(old))
+    assert handle.metric_routes(new) is current
+    assert runtime.artifact_metric_binding("hidden")["datasets"] == []
+
+
+def test_metric_routes_retry_failed_first_read(make_runtime, monkeypatch):
+    handle = make_runtime()._registry.snapshot()[1][0][1]
+    engine = handle.get()
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "metrics", MagicMock(side_effect=RuntimeError("read failed")))
+        with pytest.raises(RuntimeError, match="read failed"):
+            handle.metric_routes(engine)
+    assert any(row["name"] == "revenue" for row in handle.metric_routes(engine))

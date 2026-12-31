@@ -104,3 +104,26 @@ async def test_a_window_needs_its_time_axis_through_a_compose_too(runtime, metri
     assert axis.required is True
     assert axis.required_reason == "time_axis"
     assert axis.time_granularities
+
+
+@pytest.mark.asyncio
+async def test_shared_catalog_preserves_dashboard_sql(runtime, monkeypatch):
+    import asyncio
+
+    from datus.tools.semantic_tools.dosi import engine as engines
+
+    args = dict(metrics=["score_total"], dimensions=["scores.product"], dry_run=True)
+    cold = await runtime.compile_for_sql_execution(**args)
+    assert cold.metadata["sql"]
+    assert engines.evict_shared_engine_handles(runtime.config.semantic_model_path) == 1
+    reads = []
+    original = engines._all_metrics
+
+    def count_reads(engine):
+        reads.append(engine)
+        return original(engine)
+
+    monkeypatch.setattr(engines, "_all_metrics", count_reads)
+    results = await asyncio.gather(*(runtime.compile_for_sql_execution(**args) for _ in range(6)))
+    assert [result.metadata["sql"] for result in results] == [cold.metadata["sql"]] * 6
+    assert len(reads) == 1

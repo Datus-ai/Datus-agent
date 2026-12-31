@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import threading
+from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -38,6 +39,7 @@ from datus.tools.semantic_tools.dosi.engine import (
     EngineHandle,
     EngineRegistry,
     PathAllowed,
+    _all_metrics,
     binding_supports_ontology,
     call_dosi,
     datus_extension_version,
@@ -78,14 +80,6 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 
-def _all_metrics(engine: Any) -> List[Dict[str, Any]]:
-    """Internal routing and projection need even non-discoverable metrics."""
-    try:
-        return engine.metrics(include_hidden=True)
-    except TypeError:  # Older bindings accept no keyword arguments.
-        return engine.metrics()
-
-
 def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, Any]]:
     """Read bounded history evidence from the executing engine, even if its handle has since reloaded."""
     definitions = {}
@@ -105,7 +99,7 @@ def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, 
     return definitions
 
 
-def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
+def _uses_window(metrics: list[str], catalog: dict[str, Mapping[str, Any]]) -> bool:
     """A derived metric can read a window without declaring a window of its own."""
     pending = list(metrics)
     seen = set()
@@ -617,7 +611,7 @@ class DosiRuntime:
                 )
             )
         handle = dict(handles)[path]
-        metric = next((row for row in _all_metrics(handle.get()) if row.get("name") == metric_name), None)
+        metric = next((row for row in handle.metric_routes(handle.get()) if row.get("name") == metric_name), None)
         if metric is None:
             raise SemanticCoreException("Metric is absent from the compiled model")
         return {
@@ -661,7 +655,7 @@ class DosiRuntime:
         dimensions = list(dimensions or [])
         # Fetch native metadata off the event loop.
         dimension_rows = await asyncio.to_thread(engine.dimensions)
-        metric_rows = await asyncio.to_thread(_all_metrics, engine)
+        metric_rows = await asyncio.to_thread(handle.metric_routes, engine) if where or context_filter else ()
         dataset_names: List[str] = []
         if handle.has_ontology:
             dataset_names = await asyncio.to_thread(lambda: [str(row.get("name")) for row in engine.datasets()])
@@ -1474,7 +1468,7 @@ class DosiRuntime:
                         )
                     model_to_path[model_name] = model_path
                 available_handles.append((model_path, handle))
-                for row in _all_metrics(engine):
+                for row in handle.metric_routes(engine):
                     metric_name = str(row.get("name") or "").strip()
                     if not metric_name:
                         continue
@@ -1798,7 +1792,7 @@ class DosiRuntime:
     def _build_query(
         self,
         dimension_rows: List[Dict[str, Any]],
-        metric_rows: List[Dict[str, Any]],
+        metric_rows: Sequence[Mapping[str, Any]],
         *,
         metrics: List[str],
         dimensions: List[str],
