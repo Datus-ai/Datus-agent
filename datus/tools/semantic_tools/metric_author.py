@@ -317,7 +317,7 @@ class MetricAuthor:
         return node
 
     def _candidate(
-        self, name: str, node: dict, existing: _MetricLocation | None, *, preview: bool = False
+        self, name: str, node: dict, existing: _MetricLocation | None, *, preview: bool = False, restore: bool = False
     ) -> tuple[str, List[Any], int, int]:
         """Stage the same owner-aware mutation for previews and writes."""
         if existing:
@@ -332,6 +332,13 @@ class MetricAuthor:
             owner = existing.owner
         else:
             dataset, short = split_metric_name(name)
+            declared = node.get("name")
+            if restore and isinstance(declared, str) and "." in declared:
+                # A deleted legacy declaration can itself contain dots, even at the model root.
+                if name == declared:
+                    dataset, short = None, declared
+                elif name.endswith("." + declared):
+                    dataset, short = name.removesuffix("." + declared), declared
             target = self._model_owning_dataset(dataset or _datus_hints(node).get("dataset"))
             if dataset and not target:
                 raise self._error_cls(f"Dataset {dataset!r} does not exist.")
@@ -354,7 +361,7 @@ class MetricAuthor:
             owner = parent.setdefault("metrics", [])
             if not isinstance(owner, list):
                 raise self._error_cls("metrics must be a list of metric objects")
-        if not isinstance(short, str) or node["name"] != short or "." in short:
+        if not isinstance(short, str) or node["name"] != short or ("." in short and not restore):
             raise self._error_cls(
                 f"Metric name in source (`{node['name']}`) does not match the short name of `{name}`."
             )
@@ -365,6 +372,9 @@ class MetricAuthor:
                 prepare_metric_uids(model, prior)
             else:
                 owner.append(node)
+                if restore:
+                    # Rollback reinstates an existing declaration at its original scope.
+                    prior = model
             validate_declarations(model, prior)
             validate_metric_uids(model)
         except ValueError as exc:
@@ -379,6 +389,7 @@ class MetricAuthor:
         *,
         subject_path: Optional[List[str]] = None,
         create: bool = False,
+        restore: bool = False,
     ) -> MetricMutationResult:
         node = self._parse_node(source)
         if subject_path is not None:
@@ -390,7 +401,7 @@ class MetricAuthor:
         if not create and existing is None:
             raise self._error_cls(f"Metric `{metric_name}` does not exist; use create=True.")
 
-        file_path, docs, doc_index, model_index = self._candidate(metric_name, node, existing)
+        file_path, docs, doc_index, model_index = self._candidate(metric_name, node, existing, restore=restore)
         _atomic_write(file_path, docs)
         return MetricMutationResult(
             name=metric_name,

@@ -552,6 +552,9 @@ class DynamicAtReferenceCompleter(Completer):
                 levels.append("")
             elif rest.count('"') % 2:
                 levels = split_reference_path(rest[: rest.rfind('"')]) + [rest[rest.rfind('"') :]]
+            elif rest == '""' or rest.endswith('.""'):
+                # The path splitter drops empty components, but completion must replace both quotes.
+                levels = split_reference_path(rest[:-2]) + [""]
 
         prefix = levels[-1] if levels else ""
         current_level = len(levels)
@@ -570,7 +573,7 @@ class DynamicAtReferenceCompleter(Completer):
             if not isinstance(current_dict, (dict, list)):
                 return
         replace_length = len(prefix)
-        if self.qualified_leaves and prefix and rest.endswith(f'"{prefix}"'):
+        if self.qualified_leaves and rest.endswith(f'"{prefix}"'):
             replace_length += 2
         # Handle case where last level is a list
         prefix_for_match = prefix.strip().lower()
@@ -1575,7 +1578,11 @@ class AtReferenceParser:
 
         # Extract Metric references
         for match in self.patterns["Metrics"].finditer(text):
-            path = ".".join(quote_path_segment(part) for part in split_reference_path(match.group(1)))
+            # Keep literal punctuation quoted for the second split in parse_at_context.
+            path = ".".join(
+                f'"{part}"' if part[-1] in ".,;:!?)]}" else quote_path_segment(part)
+                for part in split_reference_path(match.group(1))
+            )
             if path:
                 results["metrics"].append(path)
 

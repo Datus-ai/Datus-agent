@@ -114,3 +114,35 @@ metrics:
     )
     assert not result["valid"] and result["patches"] == []
     assert "compose cannot reference dotted metric" in result["validation"]["issues"][0]["message"]
+
+
+@pytest.mark.parametrize("dataset,nested", [("sales", False), ("orders", False), ("sales", True)])
+def test_restore_legacy_dotted_metric_to_original_owner(tmp_path, dataset, nested):
+    from datus.tools.semantic_tools.dosi.authoring import DosiAuthoringError
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    target = tmp_path / "shop.yml"
+    owner = {"name": dataset, "source": dataset, "fields": [{"name": "id", "expression": {"sql": "id"}}]}
+    model = {"version": "0.3.0.dev0", "name": "shop", "datasets": [owner]}
+    metric = {
+        "name": "orders.legacy",
+        "expression": {"sql": "COUNT(id)" if nested else f"COUNT({dataset}.id)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"uid": "a" * 24}}],
+    }
+    (owner if nested else model)["metrics"] = [metric]
+    target.write_text(yaml.safe_dump(model))
+    runtime = DosiRuntime(DosiConfig(semantic_model_path=str(target)))
+    name = f"{dataset}.orders.legacy" if nested else "orders.legacy"
+    source = runtime.read_metric_source(name)
+    assert runtime.delete_metric_source(name).deleted
+    deleted = yaml.safe_load(target.read_text())
+    assert (deleted["datasets"][0] if nested else deleted)["metrics"] == []
+    with pytest.raises(DosiAuthoringError, match="does not exist|short name"):
+        runtime.write_metric_source(name, source.text, create=True)
+    invalid = source.model_copy(update={"name": f"{dataset}.orders.legacy", "text": source.text + "filter: id > 0\n"})
+    with pytest.raises(DosiAuthoringError, match="unsupported dataset-scoped execution extensions"):
+        runtime.restore_metric_source(invalid)
+    assert yaml.safe_load(target.read_text()) == deleted
+    assert runtime.restore_metric_source(source).created
+    assert yaml.safe_load(target.read_text()) == model

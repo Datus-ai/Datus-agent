@@ -1937,7 +1937,9 @@ async def test_turn_limit_lazy_recovery(real_agent_config, mock_llm_create, monk
 async def test_turn_limit_planned_model_collision_second_exhaustion_and_delivery(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.tools.permission.permission_config import PermissionConfig
 
+    real_agent_config.permissions_config = PermissionConfig.from_dict({"default_permission": "allow"})
     real_agent_config.agentic_nodes[SemanticModelingAgenticNode.NODE_NAME].pop("max_turns", None)
     node = SemanticModelingAgenticNode(real_agent_config)
     assert node.max_turns == 300
@@ -2114,3 +2116,36 @@ async def test_resume_rechecks_scope_and_writability_before_editing(real_agent_c
     assert node.authoring_session.rollback()
     assert target.read_text() == original
     assert public in node.checkpoints.notice()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_tool,level", [("upsert_osi_datasets", "deny"), ("upsert_osi_metrics", "ask")])
+async def test_validation_resume_requires_unconditional_edit_access(
+    real_agent_config, mock_llm_create, monkeypatch, edit_tool, level
+):
+    from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel
+    from datus.tools.permission.permission_manager import PermissionManager
+
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    (checkpoint,) = node.checkpoints.directory.glob("*.json")
+    saved = checkpoint.read_bytes()
+    node.permission_manager = PermissionManager(
+        PermissionConfig.from_dict(
+            {
+                "default_permission": "allow",
+                "rules": [{"tool": "semantic_tools", "pattern": edit_tool, "permission": level}],
+            }
+        )
+    )
+    await node._before_stream(MagicMock())
+    check = node.permission_manager.check_permission
+    assert check("semantic_tools", "validate_semantic", node.get_node_name()) == PermissionLevel.ALLOW
+    assert check("semantic_tools", edit_tool, node.get_node_name()) == PermissionLevel(level)
+    result = node.semantic_tools.validate_semantic(scope="semantic_model", semantic_model_file=public)
+    assert result.success == 1, result.error
+    assert target.read_bytes() == original.encode()
+    assert node.authoring_session._target_precondition("verify_semantic_outputs", semantic_model_file=public) is None
+    assert target.read_bytes() == original.encode()
+    assert checkpoint.read_bytes() == saved

@@ -1156,3 +1156,30 @@ def test_qualified_metric_without_subject_replaces_unquoted_suffix(real_agent_co
     (completion,) = completer.get_completions(Document(text), None)
     assert completion.text == '"orders.revenue"'
     assert text[: completion.start_position] + completion.text == '@Metrics "orders.revenue"'
+
+
+@pytest.mark.parametrize("parent", ["Finance", ""])
+def test_empty_quoted_metric_leaf_is_replaced(real_agent_config, parent):
+    completer = AtReferenceCompleter(real_agent_config)
+    leaves = {"revenue": "Total"}
+    prefix = f"{parent}." if parent else ""
+    completer.metric_completer._apply_snapshot({parent: leaves} if parent else leaves, {}, max_level=2 if parent else 1)
+    text = f'@Metrics {prefix}""'
+    (completion,) = completer.get_completions(Document(text), None)
+    assert completion.start_position == -2
+    assert text[: completion.start_position] + completion.text == f'@Metrics {prefix}"revenue"'
+
+
+@pytest.mark.parametrize("suffix", list(".,;:!?)]}"))
+def test_metric_quoted_terminal_punctuation_round_trip(real_agent_config, monkeypatch, suffix):
+    from datus.storage.metric.store import MetricRAG
+
+    name = f"revenue{suffix}"
+    rows = [{"subject_path": ["Finance"], "name": leaf, "description": "Total"} for leaf in ("revenue", name)]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    reference = "@Metrics " + completer.metric_completer.format_path_for_completion(f"Finance/{name}")
+    _, matched, _, _ = completer.parse_at_context(reference)
+    assert [metric.name for metric in matched] == [name]
+    _, plain, _, _ = completer.parse_at_context(f"Check @Metrics Finance.{name}")
+    assert [metric.name for metric in plain] == ["revenue"]

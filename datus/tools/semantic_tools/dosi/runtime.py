@@ -1332,7 +1332,7 @@ class DosiRuntime:
         self.load_model(source.file_path, allow_invalid=True)
         return DosiMetricAuthor(
             source.file_path, load_model=lambda path: self.load_model(path, allow_invalid=True)
-        ).write(source.name, source.text, create=True)
+        ).write(source.name, source.text, create=True, restore=True)
 
     # ==================== Internals ====================
 

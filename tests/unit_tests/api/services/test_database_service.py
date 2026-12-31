@@ -1953,3 +1953,27 @@ async def test_nested_metric_prepare_and_save_share_rc1_boundary(tmp_path):
     )
     assert rejected.success is False and "fill_nulls_with" in rejected.errorMessage
     assert target.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_prepare_unchanged_dotted_metric_with_legacy_extensions(tmp_path):
+    from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
+
+    service = _service(models_root=tmp_path)
+    previous = yaml.safe_load(_flat_osi_yaml(metric_name="orders.total"))
+    previous["version"] = "0.2.0.dev0"
+    previous["metrics"][0]["custom_extensions"] = [
+        {"vendor_name": "DATUS", "data": '{"subject_path":["sales","orders"]}'}
+    ]
+    original = yaml.safe_dump(previous, sort_keys=False)
+    target, selector = _write_model(tmp_path, original)
+    candidate = original + "description: Updated model\n"
+    prepared = prepare_metric_definitions(candidate, ["orders.total"], previous=previous)
+    assert previous == yaml.safe_load(original)
+    assert prepared["valid"] is True, prepared["validation"]
+    assert prepared["patches"] == []
+    result = await service.validate_semantic_model(
+        ValidateSemanticModelInput(semantic_model_file=selector, semantic_model_name="orders", yaml=candidate)
+    )
+    assert result.success and result.data.valid, result
+    assert target.read_text() == original

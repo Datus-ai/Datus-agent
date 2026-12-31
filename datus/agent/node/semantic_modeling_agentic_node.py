@@ -236,8 +236,22 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                     raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
         self.checkpoints = SemanticCheckpoints(self.authoring_session, self.session_id, self.scope, self.session_subdir)
+        self.authoring_session.allow_validation_resume = self._can_auto_restore_draft()
         self.authoring_session.resume_target = self.checkpoints.restore
         self._draft_notice = self.checkpoints.notice()
+
+    def _can_auto_restore_draft(self) -> bool:
+        """Read-only validation can restore a draft only when all scoped edits are preapproved."""
+        manager = self.permission_manager
+        if manager is None:
+            return True
+        tools = ["upsert_osi_datasets"]
+        if self.authoring_scope != "datasets":
+            tools.append("upsert_osi_metrics")
+        return all(
+            manager.check_permission("semantic_tools", tool, node_name=self.get_node_name()) == PermissionLevel.ALLOW
+            for tool in tools
+        )
 
     async def _stream_once(self, ctx: StreamRunContext) -> AsyncGenerator[ActionHistory, None]:
         try:

@@ -140,7 +140,14 @@ def prepare_metric_definitions(
         models = [document] if isinstance(document, dict) and "datasets" in document else None
         if not isinstance(models, list) or len(models) != 1:
             raise ValueError("The editor requires one root model with datasets")
-        validate_declarations(document, previous)
+        prior = copy.deepcopy(previous) if isinstance(previous, dict) else None
+        if prior is not None:
+            try:
+                upgrade_document(prior)
+            except ValueError:
+                # A corrupt extension on disk must not prevent repairing the candidate.
+                prior = previous
+        validate_declarations(document, prior)
         metrics = list(iter_metrics(document))
         by_name = {name: metric for name, metric, _ in metrics}
         if len({name.lower() for name in by_name}) != len(metrics):
