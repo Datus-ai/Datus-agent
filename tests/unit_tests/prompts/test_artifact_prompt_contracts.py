@@ -322,3 +322,41 @@ def test_dashboard_render_guidance_and_canonical_jsx_use_source_neutral_hook(das
         "recommends useQuery": True,
         "legacy hook references outside compatibility notes": 0,
     }
+
+
+def test_monthly_dashboard_uses_current_selector_and_lazy_fallback(dashboard_prompt):
+    import subprocess
+
+    section = dashboard_prompt.split("## Monthly selectors and rolling trends", 1)[1].split("## Filter UI", 1)[0]
+    for rule in ("permission scope", "non-date filters", "untruncated", "separate child component", "on refresh"):
+        assert rule in section
+    # Run the actual generated guidance with the same result shape as useQuery.
+    example = re.search(r"```js\n(.*?)\n```", section, re.S).group(1)
+    cases = """
+    const assert = require('node:assert/strict');
+    const rows = Array.from({length: 24}, (_, i) => ({
+        month: new Date(Date.UTC(2024, i, 1)).toISOString().slice(0, 7), value: i
+    }));
+    const source = {data: {rows: [...rows].reverse()}};
+    rows[13].value = null;
+    rows[14].value = 0;
+    const latest = monthlyTrend(source, null, true);
+    assert.equal(latest.kind, 'reuse');
+    assert.equal(latest.end, '2025-12');
+    assert.equal(latest.options.length, 24);
+    assert.deepEqual(latest.rows, rows.slice(12));
+    assert.deepEqual(monthlyTrend(source, '2025-02', true).rows, rows.slice(2, 14));
+    assert.equal(monthlyTrend(source, '2024-11', true).kind, 'fetch');
+    assert.equal(monthlyTrend(source, null, false).kind, 'fetch');
+    for (const bad of [rows.filter((_, i) => i !== 14), [...rows, rows[17]],
+                       [...rows.slice(0, 23), {month: '2025-12'}]]) {
+        assert.equal(monthlyTrend({data: {rows: bad}}, null, true).kind, 'fetch');
+    }
+    assert.deepEqual(monthlyTrend({...source, isLoading: true}, null, true), {kind: 'loading'});
+    assert.deepEqual(monthlyTrend({...source, errorMessage: 'denied'}, null, true), {kind: 'error'});
+    assert.deepEqual(monthlyTrend({data: {rows: []}}, null, true), {kind: 'empty'});
+    const fresh = {data: {rows: rows.map(r => ({...r, value: 99}))}};
+    assert.ok(monthlyTrend(fresh, null, true).rows.every(r => r.value === 99));
+    assert.equal(source.data.rows[0].month, '2025-12');
+    """
+    subprocess.run(["node", "-e", example + cases], check=True, timeout=10)
