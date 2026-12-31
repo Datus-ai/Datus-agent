@@ -81,6 +81,9 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     page = (await chat_client.get("/api/v1/chat/history/page", params={"session_id": sid, "limit": 1})).json()
     assert page["success"] is True
     assert page["data"]["display_name"] == "Total order amount"
+    latest = find_event(parse_sse_body(followup.text), "end")["data"]
+    assert page["data"]["last_call_input_tokens"] == latest["session_total_tokens"] > 0
+    assert page["data"]["context_length"] == latest["context_length"]
     assert page["data"]["has_more"] is True
     assert [turn["text"] for turn in page["data"]["turns"]] == ["What was the previous total?"]
     assert "350 USD" in json.dumps(page["data"]["messages"])
@@ -459,6 +462,14 @@ async def test_http_project_eviction_closes_native_connections_and_rebuilds(reso
     detail = await client.get("/api/v1/table/detail", params={"table": "orders"})
     assert detail.json()["success"], detail.text
     original = cache._cache["default"]
+    # Manual rewrites must keep the service active until the reservation is released.
+    registry = original.task_manager
+    assert registry.try_begin_compaction("eviction-check", None)
+    try:
+        assert original.has_active_tasks()
+    finally:
+        registry.end_compaction("eviction-check", rewritten=False)
+    assert not original.has_active_tasks()
     managers = [original.cli.db_manager, original.datasource.db_manager]
     native = [manager.first_conn("sales").connection for manager in managers]
     assert all(tuple(connection.execute("SELECT 1").fetchone()) == (1,) for connection in native)

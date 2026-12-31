@@ -192,17 +192,20 @@ class TestChatAgentic:
                 cli.run()
 
         actions = cli.actions.get_actions()
-        assert len(actions) > 0, "Should have action history"
 
         # Verify action sequence includes chat_response
         action_types = [a.action_type for a in actions]
         assert "chat_response" in action_types, f"Should have chat_response action, got types: {action_types}"
 
         # Verify session info
-        assert cli.chat_commands.current_node is not None, "Should have an active chat node"
-        session_info = await cli.chat_commands.current_node.get_session_info()
-        assert session_info.get("session_id"), "Should have a valid session ID"
+        node = cli.chat_commands.current_node
+        session_info = await node.get_session_info()
+        assert session_info["session_id"] == node.session_id and node.session_id
         assert session_info.get("action_count", 0) > 0, "Session should have recorded actions"
+
+        reading = node.session_manager.load_context_state(session_info["session_id"])
+        assert reading is not None and reading.last_call_input_tokens > 0
+        assert reading.context_length == (node.context_length or 0)
 
     def test_single_turn_chat(self, mock_args, tmp_path):
         """N5-01: Basic single-turn chat generates SQL and returns result."""
