@@ -2120,8 +2120,9 @@ async def test_resume_rechecks_scope_and_writability_before_editing(real_agent_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit_tool,level", [("upsert_osi_datasets", "deny"), ("upsert_osi_metrics", "ask")])
+@pytest.mark.parametrize("switch_mid_turn", [False, True])
 async def test_validation_resume_requires_unconditional_edit_access(
-    real_agent_config, mock_llm_create, monkeypatch, edit_tool, level
+    real_agent_config, mock_llm_create, monkeypatch, edit_tool, level, switch_mid_turn
 ):
     from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel
     from datus.tools.permission.permission_manager import PermissionManager
@@ -2131,7 +2132,7 @@ async def test_validation_resume_requires_unconditional_edit_access(
     )
     (checkpoint,) = node.checkpoints.directory.glob("*.json")
     saved = checkpoint.read_bytes()
-    node.permission_manager = PermissionManager(
+    restricted = PermissionManager(
         PermissionConfig.from_dict(
             {
                 "default_permission": "allow",
@@ -2139,7 +2140,11 @@ async def test_validation_resume_requires_unconditional_edit_access(
             }
         )
     )
+    if not switch_mid_turn:
+        node.permission_manager = restricted
     await node._before_stream(MagicMock())
+    assert node._can_auto_restore_draft() is switch_mid_turn
+    node.permission_manager = restricted
     check = node.permission_manager.check_permission
     assert check("semantic_tools", "validate_semantic", node.get_node_name()) == PermissionLevel.ALLOW
     assert check("semantic_tools", edit_tool, node.get_node_name()) == PermissionLevel(level)

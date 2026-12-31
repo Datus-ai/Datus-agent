@@ -1183,3 +1183,22 @@ def test_metric_quoted_terminal_punctuation_round_trip(real_agent_config, monkey
     assert [metric.name for metric in matched] == [name]
     _, plain, _, _ = completer.parse_at_context(f"Check @Metrics Finance.{name}")
     assert [metric.name for metric in plain] == ["revenue"]
+
+
+@pytest.mark.parametrize("root_first", [True, False])
+def test_root_metric_and_same_named_subject_coexist(real_agent_config, monkeypatch, root_first):
+    from datus.storage.metric.store import MetricRAG
+
+    root = {"subject_path": [], "name": "Finance", "description": "Root metric"}
+    child = {"subject_path": ["Finance"], "name": "revenue", "description": "Total"}
+    rows = [root, child] if root_first else [child, root]
+    monkeypatch.setattr(MetricRAG, "search_all_metrics", lambda self: rows)
+    completer = AtReferenceCompleter(real_agent_config)
+    metrics = completer.metric_completer
+    metrics._ensure_loaded()
+    assert metrics.last_error is None
+    assert set(metrics.flatten_data) == {"Finance", "Finance/revenue"}
+    (completion,) = completer.get_completions(Document("@Metrics Finance."), None)
+    assert completion.text == '"revenue"'
+    _, matched, _, _ = completer.parse_at_context("@Metrics Finance")
+    assert [(metric.name, metric.subject_path) for metric in matched] == [("Finance", [])]

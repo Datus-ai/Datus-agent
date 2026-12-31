@@ -170,7 +170,7 @@ class SemanticAuthoringSession:
         self._active_restores = 0
         self.exhausted = False
         self.resume_target: Callable[[str, str], bool] | None = None
-        self.allow_validation_resume = True
+        self.allow_validation_resume: Callable[[], bool] | bool = True
         self.delete_target_allowed = False
         self._host_has_net_changes = host_has_net_changes or self.has_net_changes
         self._submitted_delivery: tuple[dict[str, Any], DeliveryRevision] | None = None
@@ -365,11 +365,12 @@ class SemanticAuthoringSession:
         selector = semantic_model_file or state.selected_path
         if selector and not state.artifact_deleted:
             try:
+                allow_resume = self.allow_validation_resume
                 if (
                     name in _TARGET_REQUIRED_TOOLS
-                    and self.allow_validation_resume
                     and self.resume_target
                     and (not datasource or datasource == self.agent_config.current_datasource)
+                    and (allow_resume() if callable(allow_resume) else bool(allow_resume))
                 ):
                     self.resume_target(selector, "")
                 if semantic_model_file:

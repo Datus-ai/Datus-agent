@@ -965,7 +965,10 @@ class DatasourceService:
             and isinstance(previous.get("semantic_model"), list)
             and previous["semantic_model"]
         ):
+            version = previous.get("version")
             previous = previous["semantic_model"][0]
+            if isinstance(previous, dict) and version is not None and "version" not in previous:
+                previous["version"] = version
         return previous
 
     @staticmethod

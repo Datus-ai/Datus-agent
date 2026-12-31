@@ -236,7 +236,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                     raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
         self.checkpoints = SemanticCheckpoints(self.authoring_session, self.session_id, self.scope, self.session_subdir)
-        self.authoring_session.allow_validation_resume = self._can_auto_restore_draft()
+        self.authoring_session.allow_validation_resume = self._can_auto_restore_draft
         self.authoring_session.resume_target = self.checkpoints.restore
         self._draft_notice = self.checkpoints.notice()
 

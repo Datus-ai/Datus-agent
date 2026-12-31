@@ -1956,20 +1956,28 @@ async def test_nested_metric_prepare_and_save_share_rc1_boundary(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_prepare_unchanged_dotted_metric_with_legacy_extensions(tmp_path):
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_prepare_unchanged_dotted_metric_with_legacy_extensions(tmp_path, wrapped):
+    from datus.api.models.table_models import PrepareMetricDefinitionsInput
     from datus.tools.semantic_tools.dosi.editing import prepare_metric_definitions
 
     service = _service(models_root=tmp_path)
-    previous = yaml.safe_load(_flat_osi_yaml(metric_name="orders.total"))
-    previous["version"] = "0.2.0.dev0"
-    previous["metrics"][0]["custom_extensions"] = [
-        {"vendor_name": "DATUS", "data": '{"subject_path":["sales","orders"]}'}
-    ]
-    original = yaml.safe_dump(previous, sort_keys=False)
+    model = yaml.safe_load(_flat_osi_yaml(metric_name="orders.total"))
+    model["version"] = "0.2.0.dev0"
+    model["metrics"][0]["custom_extensions"] = [{"vendor_name": "DATUS", "data": '{"subject_path":["sales","orders"]}'}]
+    expected = dict(model)
+    document = {"version": model.pop("version"), "semantic_model": [model]} if wrapped else model
+    original = yaml.safe_dump(document, sort_keys=False)
     target, selector = _write_model(tmp_path, original)
-    candidate = original + "description: Updated model\n"
+    model["description"] = "Updated model"
+    candidate = yaml.safe_dump(document, sort_keys=False)
+    response = await service.prepare_metric_definitions(
+        PrepareMetricDefinitionsInput(semantic_model_file=selector, yaml=candidate, changed_metrics=["orders.total"])
+    )
+    assert response.success and response.data.valid, response
+    previous = service._previous_osi_model(target)
     prepared = prepare_metric_definitions(candidate, ["orders.total"], previous=previous)
-    assert previous == yaml.safe_load(original)
+    assert previous == expected
     assert prepared["valid"] is True, prepared["validation"]
     assert prepared["patches"] == []
     result = await service.validate_semantic_model(

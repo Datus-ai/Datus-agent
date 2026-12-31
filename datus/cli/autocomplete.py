@@ -876,6 +876,7 @@ class MetricsCompleter(DynamicAtReferenceCompleter):
         data = rag.search_all_metrics()
         result: Dict[str, Any] = {}
         flatten: Dict[str, Any] = {}
+        root_metrics = []
         max_depth = 0
         for metric in data:
             subject_path = metric.get("subject_path", [])
@@ -887,7 +888,7 @@ class MetricsCompleter(DynamicAtReferenceCompleter):
                 insert_into_dict_with_dict(result, subject_path, name, description)
                 max_depth = max(max_depth, len(subject_path) + 1)
             else:
-                result[name] = description
+                root_metrics.append((name, description))
 
             # Flatten key uses "/" separator
             flatten_key = "/".join(subject_path + [name]) if subject_path else name
@@ -896,6 +897,9 @@ class MetricsCompleter(DynamicAtReferenceCompleter):
                 "name": name,
                 "description": description,
             }
+        # Keep same-named folders navigable while retaining root metrics in the flat lookup.
+        for name, description in root_metrics:
+            result.setdefault(name, description)
         return result, flatten, max_depth or 4
 
 
