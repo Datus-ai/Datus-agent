@@ -48,7 +48,7 @@ The optional `/** @datus-title ... */` annotation at the top is used by the stan
 |---|---|---|
 | `react` | `^18.2.0` | `useState`, `useEffect`, `useRef`, `useMemo`, `useCallback`, `useContext`, `createContext`, plus the default `React` namespace |
 | `@datus/web-artifact` | runtime-provided | `useDatusArtifact`, `AnimateOnVisible` (see "Motion & animation"), `ChartCard` (see "Canonical component shape" + "Card props"), `BlockHandle` (see "Block handles for non-chart blocks"), `ChartEntryMore` (escape hatch — `ChartCard` already embeds it), `Skeleton`, `ErrorBlock` (see "Loading & error placeholders") |
-| `recharts` | `^3.8.1` | any named export (`AreaChart`, `LineChart`, `BarChart`, `RadarChart`, `PieChart`, `ResponsiveContainer`, `Tooltip`, `XAxis`, `YAxis`, `CartesianGrid`, `Area`, `Line`, `Bar`, `Radar`, `Pie`, `Cell`, etc.). **v3, not v2** — see the v3 notes below. |
+| `recharts` | `^3.11.3` | any named export (`AreaChart`, `LineChart`, `BarChart`, `RadarChart`, `PieChart`, `ResponsiveContainer`, `Tooltip`, `XAxis`, `YAxis`, `CartesianGrid`, `Area`, `Line`, `Bar`, `Radar`, `Pie`, `Cell`, etc.). **v3, not v2** — see the v3 notes below. |
 | `lucide-react` | `^0.563.0` | any icon component (`User`, `TrendingUp`, `Banknote`, `Globe`, `Landmark`, …). **Use these instead of emoji** — see the "Iconography & emoji" section below. |
 | `d3-format` | `^3.1.2` | `format` — build numeric / currency / percent / SI-prefix formatters |
 | `dayjs` | `^1.11.20` | default `dayjs` factory + `.format(pattern)` |
@@ -58,11 +58,30 @@ Do **not** import from: `react-dom`, `next/*`, `react-router*`, state-management
 
 Relative paths must stay under `render/` — `../../../escape` is rejected.
 
-**recharts is v3, not v2** — avoid these v2-only patterns the model tends to reach for:
+### Recharts 3.11 rendering rules
 
-- No `activeIndex` / `activeShape` on `<Pie>` / `<Bar>` / `<Scatter>` (removed in v3). To emphasize a slice/bar, drive its color from data via `<Cell fill>` instead.
-- `<Pie blendStroke>` removed → use `stroke="none"`.
-- SVG has no z-index; paint order follows JSX order. Put `<Tooltip>` **after** `<Legend>` in JSX so the tooltip renders on top.
+- **Put `LabelList` inside the series.** Never pass a `LabelList` or `Label` element to a series' `label` prop or to another label's `content` prop. This can cause recursive rendering and freeze the page. Use a custom SVG renderer for custom `content`.
+
+```jsx
+// Bad — the series can render the label list recursively.
+<Bar dataKey="online" stackId="sales" label={<LabelList dataKey="total" position="top" />} />
+```
+
+```jsx
+// Good — render one total per stack on the top series.
+<Bar dataKey="online" stackId="sales">
+  <LabelList dataKey="total" position="top" />
+</Bar>
+```
+
+- Import `Bar` and `LabelList` from `recharts`. Compute `total` per row. When repairing a chart, preserve the label's formatter and style.
+- The child pattern also applies to `Sankey` and `Treemap`. On `Treemap`, set `label={false}` when adding a `LabelList` child to suppress duplicate default labels.
+- Recharts can skip zero-height bars. Bind label values by `dataKey` instead of indexing the original rows. If a stack's top segment can be zero, use a `ComposedChart` with one `LabelList` on a separate `Line` for the totals (`dataKey="total" stroke="none" dot={false} activeDot={false} legendType="none" tooltipType="none"`). This keeps totals visible without adding them to the stack.
+- Give `ResponsiveContainer` a measurable parent and a positive height, e.g. `width="100%" height={300}`. Use percentage height only inside a sized parent. Allow flex/grid items to shrink with `minWidth: 0`.
+- Match each series' `xAxisId` / `yAxisId` to its axes. Give `CartesianGrid` the IDs of the axes it should follow, including any non-default IDs.
+- Give SVG gradients and clip paths unique IDs per chart instance, including repeated sparklines. Use the same ID in the definition and its `url(#...)` reference.
+- Preserve missing observations as `null` when gaps matter. Leave `connectNulls` off for stacked areas where a missing measurement must stay distinct from zero.
+- Omit the removed `activeIndex` prop on Pie, Bar and Scatter. Set category colors with `<Cell fill>`. Use `stroke="none"` in place of Pie's removed `blendStroke`. Place `Tooltip` after `Legend` in JSX.
 
 ### Import every name you reference
 
@@ -89,7 +108,7 @@ function RevenueTrendCard() {
 
   // 2. Derived data — `useMemo` with stable deps; coerce numerics with N().
   const rows = useMemo(
-    () => (data?.rows ?? []).map(r => ({ ...r, revenue: N(r.revenue) })),
+    () => (data?.rows ?? []).map(r => ({ ...r, revenue: r.revenue == null ? null : N(r.revenue) })),
     [data],
   );
 
@@ -495,9 +514,9 @@ Rules:
 
 ### Motion & animation
 
-Charts enter with motion when the reader first scrolls them into view — a chart that finished animating off-screen feels as dead as a frozen one. Keep Recharts' built-in entrance animations on; defer the mount until first-viewport-entry via the shared `AnimateOnVisible` wrapper.
+Use Recharts' built-in entrance animations by default. Mount charts when they first enter the viewport via the shared `AnimateOnVisible` wrapper.
 
-- **Don't disable Recharts defaults.** Never pass `isAnimationActive={false}` to `<Bar>` / `<Line>` / `<Area>` / `<Pie>` / `<Radar>` / `<Scatter>`. If you want no motion, omit the chart.
+- **Keep dense charts responsive.** Group data at the requested reporting grain, hide dense line dots with `dot={false}`, and show details on hover instead of labeling every point. If animation is costly, use `isAnimationActive={false}` on the affected series. Keep the chart and its data intact.
 - **Tune via three props** on each animated primitive: `animationDuration` (default `1500`ms — use `800–1200` for KPI sparklines, `1500–2000` for hero charts), `animationEasing` (prefer `'ease-out'` for entrances), `animationBegin` (default `0` — stagger related series by `index * 80–250` ms so the eye reads each one separately).
 - **Defer the mount until viewport entry.** Wrap every animated visualization in `AnimateOnVisible` from `@datus/web-artifact` — it has correct `IntersectionObserver` defaults (`rootMargin: '0px 0px -10% 0px'`, `threshold: 0.1`), disconnects after first hit, and reserves vertical space via `minHeight` so layout doesn't shift on mount. Do **not** write your own `useInView` hook.
 
