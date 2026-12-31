@@ -288,6 +288,24 @@ class TestRunWorkflow:
         assert response.sql == "SELECT 1"
 
     @pytest.mark.asyncio
+    async def test_text_answer_cannot_supply_sql_rows(self):
+        from datus.utils.exceptions import DatusException, ErrorCode
+
+        service = _make_service()
+        service.agent_config = MagicMock()
+        service.task_store = MagicMock()
+        agent = MagicMock()
+        agent.global_config.output_dir = "/tmp/out"
+        runner = agent.create_workflow_runner.return_value
+        runner.run.return_value = {"status": "completed"}
+        runner.workflow.get_last_sqlcontext.side_effect = DatusException(ErrorCode.NODE_NO_SQL_CONTEXT)
+        service.agents["test_ns"] = agent
+        response = await service.run_workflow(_make_request())
+        assert response.status == "error"
+        assert "ask_metrics" in response.error and "Run a SQL node" in response.error
+        assert not response.sql and not response.result
+
+    @pytest.mark.asyncio
     async def test_failed_run_returns_failed_status(self):
         service = _make_service()
         service.agent_config = MagicMock()

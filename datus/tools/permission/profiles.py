@@ -55,6 +55,7 @@ from datus.tools.permission.permission_config import (
     SqlStatementRules,
 )
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
+from datus.tools.registry.dosi_catalog import dosi_tools
 
 PROFILE_NAMES: tuple[str, ...] = ("normal", "auto", "dangerous")
 
@@ -69,6 +70,13 @@ def _reader_rules() -> list[PermissionRule]:
         _rule(*identity.split("."), PermissionLevel.ALLOW)
         for identity, capability in sorted(TOOL_CAPABILITIES.items())
         if capability.access == "read"
+    ]
+
+
+def _engine_writer_rules() -> list[PermissionRule]:
+    """Ask before any engine tool that writes: the family as a whole is allowed."""
+    return [
+        _rule(*tool.tool_id.split("."), PermissionLevel.ASK) for tool in dosi_tools().values() if not tool.read_only
     ]
 
 
@@ -311,7 +319,7 @@ _AUTO_BASH_ALLOW = _NORMAL_BASH_ALLOW + [
 
 NORMAL = PermissionConfig(
     default_permission=PermissionLevel.ASK,
-    rules=_NORMAL_RULES + _reader_rules(),
+    rules=_NORMAL_RULES + _reader_rules() + _engine_writer_rules(),
     bash_commands=BashCommandRules(allow=_NORMAL_BASH_ALLOW),
     # execute_sql statement classes: reads auto-allow, everything else ASK
     # (the SqlStatementRules defaults are exactly normal's posture).
@@ -354,7 +362,6 @@ _AUTO_EXTRA_RULES = [
     # plan writes
     _rule("tools", "todo_write", PermissionLevel.ALLOW),
     _rule("tools", "todo_update", PermissionLevel.ALLOW),
-    _rule("semantic_tools", "validate_semantic", PermissionLevel.ALLOW),
     # db statements: gated dynamically by ``PermissionHooks._handle_sql_permission``
     # via auto's ``sql_statements`` ruleset below (reads + non-destructive writes
     # auto-allow, destructive statements ASK), so only the standalone cross-DB
@@ -367,7 +374,7 @@ _AUTO_EXTRA_RULES = [
 
 AUTO = PermissionConfig(
     default_permission=PermissionLevel.ASK,
-    rules=_NORMAL_RULES + _AUTO_EXTRA_RULES + _reader_rules(),
+    rules=_NORMAL_RULES + _AUTO_EXTRA_RULES + _reader_rules() + _engine_writer_rules(),
     bash_commands=BashCommandRules(allow=_AUTO_BASH_ALLOW),
     # execute_sql statement classes: reads AND non-destructive writes (INSERT/
     # CREATE/benign DDL/USE) auto-allow; destructive statements (UPDATE/DELETE/

@@ -23,16 +23,6 @@ from tests.unit_tests.semantic_plan_support import plan_writer
 def _accept_any_authoring_document(monkeypatch):
     """These drive the node, not the validator, which is covered on its own."""
     monkeypatch.setattr(semantic_authoring, "validate_osi_authoring_document", lambda document, **kwargs: None)
-    monkeypatch.setattr(
-        semantic_authoring,
-        "render_required_authoring_skill",
-        lambda _name, content, *, include_osi_core=False, reference_dir=None: (
-            content
-            + ("\n## OSI Core reference shapes" if include_osi_core else "")
-            + "\n## Active DATUS capability directory"
-        ),
-    )
-    monkeypatch.setattr(semantic_authoring, "prepare_authoring_references", lambda cache_dir: cache_dir)
 
 
 def _stream_call_count(mock_llm_create) -> int:
@@ -45,7 +35,6 @@ def _record_current_compiled_evidence(node, target):
     assert (
         node.generation_evidence.record_compiled_validation(
             {
-                "contract_digest": "sha256:" + hashlib.sha256(b"contract").hexdigest(),
                 "artifact_sha256": {str(target.resolve()): "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()},
                 "compiled_metrics": list(catalog.values()),
                 "compiled_metric_digests": {
@@ -125,7 +114,7 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "list_tables",
         "describe_table",
         "execute_sql",
-        "verify_semantic_outputs",
+        "materialize_verify",
         "read_file",
         "edit_file",
         "upsert_osi_datasets",
@@ -134,7 +123,7 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "delete_osi_metrics",
         "glob",
         "grep",
-        "validate_semantic",
+        "validate",
         "write_semantic_model_plan_file",
     }.issubset(tool_names)
     assert {
@@ -146,7 +135,7 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "task",
     }.isdisjoint(tool_names)
     assert node.db_func_tool.read_only is True
-    assert node._get_required_skills() == ["dosi-semantic-authoring"]
+    assert node._get_required_skills() == ["dosi-modeling"]
 
     with patch("datus.storage.metric.store.MetricStorage.get_subject_tree_flat") as subject_tree_lookup:
         prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
@@ -154,11 +143,10 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
     assert "Resolve one model file" in prompt
     assert "The first operation on an existing file selects it for the turn" in prompt
     assert "pass the intended name as `create_model_name`" in prompt
-    assert "Treat SQL as evidence rather than a required persisted result shape" in prompt
-    assert "extract reusable fields, relationships, and native business metrics" in prompt
-    assert '<required_skill name="dosi-semantic-authoring">' in prompt
+    assert "Build and change a semantic model" in prompt
+    assert '<required_skill name="dosi-modeling">' in prompt
     node._populate_tool_registry()
-    assert node.tool_registry.get("verify_semantic_outputs") == "semantic_tools"
+    assert node.tool_registry.get("materialize_verify") == "semantic_tools"
     from datus.tools.registry.contracts import tool_definition
 
     for name in (
@@ -172,8 +160,6 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         assert tool_definition(mounted).tool_id == f"semantic_tools.{name}"
         assert node.tool_registry.get(name) == "semantic_tools"
 
-    assert "## OSI Core reference shapes" in prompt
-    assert "## Active DATUS capability directory" in prompt
     assert "ensure_metric_uids" not in tool_names
 
 
@@ -343,7 +329,7 @@ def test_resumed_session_rebuilds_legacy_key_policy_and_caches_current_skill(
     monkeypatch.setattr(
         semantic_authoring,
         "authoring_prompt_snapshot_meta",
-        lambda *_args: {"datus_extension_version": "1.5", "datus_authoring_contract_digest": "sha256:unchanged"},
+        lambda *_args: {"datus_extension_version": "1.5"},
     )
     node = SemanticModelingAgenticNode(
         agent_config=real_agent_config, execution_mode="workflow", session_id="semantic_session"
@@ -360,9 +346,8 @@ def test_resumed_session_rebuilds_legacy_key_policy_and_caches_current_skill(
     with patch.object(node, "_get_system_prompt", wraps=node._get_system_prompt) as build_prompt:
         prompt = node._get_session_system_prompt(template_context=context)
 
-        assert '<required_skill name="dosi-semantic-authoring">' in prompt
-        assert "Declare keys only from source DDL" in prompt
-        assert "Never query data to discover or verify keys" in prompt
+        assert '<required_skill name="dosi-modeling">' in prompt
+        assert "Trace the requested outputs together" in prompt
         assert node.session_manager.load_system_prompt_snapshot(node.session_id)["prompt"] == prompt
         assert node._get_session_system_prompt(template_context=context) == prompt
         build_prompt.assert_called_once()
@@ -1044,7 +1029,6 @@ def test_host_finalizer_validates_and_reconciles_complete_selected_yaml(
         }
         compiled_validation_recorded = node.generation_evidence.record_compiled_validation(
             {
-                "contract_digest": "sha256:" + hashlib.sha256(b"contract").hexdigest(),
                 "artifact_sha256": {str(target.resolve()): "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()},
                 "compiled_metrics": list(expected_compiled_catalog.values()),
                 "compiled_metric_digests": {"order_count": "sha256:" + hashlib.sha256(b"order_count").hexdigest()},
@@ -2146,11 +2130,85 @@ async def test_validation_resume_requires_unconditional_edit_access(
     assert node._can_auto_restore_draft() is switch_mid_turn
     node.permission_manager = restricted
     check = node.permission_manager.check_permission
-    assert check("semantic_tools", "validate_semantic", node.get_node_name()) == PermissionLevel.ALLOW
+    assert check("semantic_tools", "validate", node.get_node_name()) == PermissionLevel.ALLOW
     assert check("semantic_tools", edit_tool, node.get_node_name()) == PermissionLevel(level)
     result = node.semantic_tools.validate_semantic(scope="semantic_model", semantic_model_file=public)
     assert result.success == 1, result.error
     assert target.read_bytes() == original.encode()
-    assert node.authoring_session._target_precondition("verify_semantic_outputs", semantic_model_file=public) is None
     assert target.read_bytes() == original.encode()
     assert checkpoint.read_bytes() == saved
+
+
+def _validated_shop(real_agent_config, *, derived=False):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    directory = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "shop.yml"
+    model = yaml.safe_load((Path(__file__).parents[3] / "data/semantic_models/derived_shop/model.yaml").read_bytes())
+    model["metrics"] = []
+    if not derived:
+        model["datasets"] = model["datasets"][:1]
+    target.write_text(yaml.safe_dump(model, sort_keys=False))
+    relative = f"subject/semantic_models/{real_agent_config.current_datasource}/shop.yml"
+    state = node.osi_target_state
+    state.select(
+        {
+            "semantic_model_name": "shop",
+            "semantic_model_file": relative,
+            "absolute_path": str(target.resolve()),
+            "artifact_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        },
+        mode="bound",
+    )
+    state.record_metric_touch(target, None, ["orders.revenue"])
+    result = node.semantic_tools.validate_semantic(scope="all", semantic_model_name="shop")
+    assert result.success == 1, result.error
+    assert node.generation_evidence.compiled_validation_passed(target, ["orders.revenue"])
+    return node, target, relative, model
+
+
+def test_delivery_rejects_an_external_change_after_validation(real_agent_config, mock_llm_create):
+    node, target, _, _ = _validated_shop(real_agent_config)
+    target.write_bytes(target.read_bytes() + b"# changed after validation\n")
+    assert not node.generation_evidence.compiled_validation_passed(target, ["orders.revenue"])
+    with pytest.raises(RuntimeError, match="changed after selection"):
+        node.authoring_session.finalize()
+    assert node.generation_tools.metric_rag.list_artifact_rows(str(target)) == []
+
+
+@pytest.mark.parametrize("derived", [False, True])
+def test_delivery_binds_native_validation_to_final_declared_metrics(real_agent_config, mock_llm_create, derived):
+    from datus.tools.semantic_tools.metric_identity import metric_uid
+
+    node, target, relative, model = _validated_shop(real_agent_config, derived=derived)
+    session = node.authoring_session
+    before = target.read_bytes()
+    submitted = session.submit_semantic_delivery("generated", "Ready")
+    assert submitted.success == 1, submitted.error
+    assert session.finalize() == relative
+    assert target.read_bytes() != before
+    assert node.generation_evidence.compiled_validation_passed(target, ["orders.revenue"])
+    datasets = yaml.safe_load(target.read_bytes())["datasets"]
+    uid = metric_uid(datasets[0]["metrics"][0])
+    assert len(uid) == 24
+    rows = node.generation_tools.metric_rag.list_artifact_rows(str(target))
+    assert [(row["name"], row["uid"]) for row in rows] == [("orders.revenue", uid)]
+    assert datasets[1:] == model["datasets"][1:]
+
+
+@pytest.mark.asyncio
+async def test_public_validate_path_restores_checkpoint(real_agent_config, mock_llm_create, monkeypatch):
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    assert target.read_text() == original
+    await node._before_stream(MagicMock())
+    validate = next(tool for tool in node.tools if tool.name == "validate")
+    result = await validate.on_invoke_tool(None, json.dumps({"path": public}))
+    assert result["success"] == 1, result
+    assert node.osi_target_state.touched_metric_names == ["orders.total"]
+    assert yaml.safe_load(target.read_text())["datasets"][0]["metrics"][0]["name"] == "total"
+    assert node.authoring_session.rollback()
+    assert target.read_text() == original

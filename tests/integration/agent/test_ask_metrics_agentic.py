@@ -14,8 +14,6 @@ california_schools.sqlite. Each test copies the database and semantic model
 into a temporary project with its own knowledge base.
 """
 
-import csv
-import io
 import sqlite3
 
 import pytest
@@ -24,9 +22,7 @@ from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
-from datus.tools.func_tool.semantic_tools import metric_list_item_name
 from datus.utils.loggings import get_logger
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.reported_numbers import reported_numbers
 
 logger = get_logger(__name__)
@@ -57,23 +53,17 @@ class TestAskMetricsAgentic:
         assert "list_metrics" in tool_names, f"Missing list_metrics tool, got: {sorted(tool_names)}"
         assert "query_metrics" in tool_names, f"Missing query_metrics tool, got: {sorted(tool_names)}"
 
-        result = node.semantic_tools.list_metrics(limit=50, offset=0)
-        assert result.success == 1, f"list_metrics failed: {getattr(result, 'error', None)}"
-        # The catalog page is text: one ``- name (display_name) -- description`` line per metric.
-        metric_names = {
-            metric_list_item_name(line) for line in str(result.result or "").splitlines() if line.startswith("- ")
-        }
-        assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
+        tools = node.semantic_tools.engine_tools()
+        metrics = ["school_count", "total_enrollment_k12"]
+        listed = tools.call("list_metrics", {})
+        assert listed.success == 1, listed.error
+        assert all(metric in listed.result for metric in metrics), listed.result
 
-        queried = node.semantic_tools.query_metrics(metrics=["school_count", "total_enrollment_k12"])
-        assert queried.success == 1, f"query_metrics failed: {queried.error}"
-        cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
-        assert cached["columns"] == ["school_count", "total_enrollment_k12"]
-        assert cached["row_count"] == 1
-        rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-        assert len(rows) == 1
-        assert int(rows[0]["school_count"]) == 9986
-        assert float(rows[0]["total_enrollment_k12"]) == 6199569.0
+        queried = tools.call("query_metrics", {"metrics": metrics})
+        assert queried.success == 1, queried.error
+        columns, values = (line.split(",") for line in queried.result.splitlines()[-2:])
+        assert columns == metrics
+        assert [float(value) for value in values] == [9986, 6199569]
 
     @pytest.mark.asyncio
     async def test_answers_metric_question_end_to_end(self, bird_school_semantic_project):
@@ -85,6 +75,18 @@ class TestAskMetricsAgentic:
                 "and what is the total K-12 enrollment? List the metrics first, then query them. Give exact counts."
             ),
         )
+
+        from datus.tools.registry.dosi_catalog import dosi_tools
+
+        node._prepare_turn_tools()
+        mounted = {tool.name: tool.params_json_schema for tool in node.tools}
+        query = mounted["query_metrics"]["properties"]
+        for name in ("metrics", "group_by", "where_sql"):
+            assert query[name] == dosi_tools()["query_metrics"].input_schema["properties"][name]
+        assert {"get_query_metrics_result", "select_final_metric_result"}.isdisjoint(mounted)
+        prompt = node._get_system_prompt()
+        assert '<required_skill name="dosi-query">' in prompt
+        assert '<skill name="dosi-attribution">' in prompt
 
         action_manager = ActionHistoryManager()
         actions = []
@@ -103,6 +105,9 @@ class TestAskMetricsAgentic:
         }
         assert {"list_metrics", "query_metrics"} <= successful_tools, successful_tools
         assert node.result.success is True, node.result.error
+        assert {tool.name: tool.params_json_schema for tool in node.tools if tool.name in dosi_tools()} == {
+            name: schema for name, schema in mounted.items() if name in dosi_tools()
+        }
 
         source = bird_school_semantic_project.current_db_config().uri.removeprefix("sqlite:///")
         with sqlite3.connect(source) as db:

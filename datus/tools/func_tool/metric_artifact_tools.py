@@ -112,6 +112,7 @@ def execute_metric_artifact_query(
     params: dict[str, Any] | None = None,
     policy_context: dict[str, Any] | None = None,
     saved: MetricQueryFile | None = None,
+    snapshot_runtime=None,
     saved_columns: list[QueryColumnMeta] | None = None,
 ) -> tuple[QueryResultFile, dict[str, Any]]:
     """The engine owns calculation; DBFuncTool owns warehouse read enforcement."""
@@ -123,7 +124,7 @@ def execute_metric_artifact_query(
         from datus.utils.artifact_datasource import runtime_artifact_query
 
         saved = runtime_artifact_query(db_tool.agent_config, saved)
-    runtime = semantic_tools.runtime
+    runtime = snapshot_runtime if snapshot_runtime is not None else semantic_tools.runtime
     if runtime is None:
         raise ValueError("metric runtime unavailable")
     if saved:
@@ -136,22 +137,26 @@ def execute_metric_artifact_query(
         if not detail_result.success:
             raise ValueError(detail_result.error or "failed to resolve metric record")
         detail = detail_result.result
-        if not isinstance(detail, dict) or detail.get("name") != query.metric.name:
+        if (
+            not isinstance(detail, dict)
+            or detail.get("name") != query.metric.name
+            or not isinstance(detail.get("path"), list)
+        ):
             raise ValueError("metric identity could not be resolved")
-        if not detail.get("path"):
-            raise ValueError(
-                "metric has no available knowledge-base subject path; saving a metric query requires an indexed "
-                "subject identity — verify knowledge-base sync and metric access "
-                "(changing metric.path cannot resolve this)"
-            )
-        if detail.get("path") != query.metric.path:
-            raise ValueError(
-                "metric subject path does not match the indexed identity; inspect the metric with get_metric "
-                "to verify its subject path"
-            )
+        if query.metric.path and detail["path"] != query.metric.path:
+            raise ValueError("metric subject path does not match the model")
+        query.metric.path = detail["path"]
     # Binding errors can list catalog candidates, so new saves must verify scope and identity first.
     binding = runtime.artifact_metric_binding(query.metric.name)
     model_path = Path(binding["model_path"]).resolve()
+
+    def check_reader_scope() -> None:
+        if saved:
+            denied = semantic_tools._check_metric_scope([query.metric.name], model_path=model_path)
+            if denied:
+                raise DatusException(ErrorCode.POLICY_DENIED, message=denied.error)
+
+    check_reader_scope()
     # Absolute Studio paths are never persisted or accepted from a viewer.
     relative_path = model_path.relative_to(project_root.resolve()).as_posix()
     if not saved:
@@ -227,6 +232,7 @@ def execute_metric_artifact_query(
         result = db_tool.execute_read_enforced(
             sql, connector, datasource=datasource, result_format="arrow", policy_context=effective_policy_context
         )
+    check_reader_scope()
     if not result.success:
         if getattr(result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
             raise DatusException(ErrorCode.DB_FILE_LOCKED)
@@ -297,6 +303,7 @@ def execute_published_metric_query(
     query: MetricQueryFile,
     *,
     runtime_config,
+    semantic_tools,
     db_tool,
     params,
     policy_context,
@@ -304,7 +311,6 @@ def execute_published_metric_query(
 ):
     """Compile only the artifact's frozen model, including standalone dashboards."""
     from tempfile import TemporaryDirectory
-    from types import SimpleNamespace
 
     from datus.tools.semantic_tools.dosi import DosiRuntime
     from datus.utils.artifact_datasource import runtime_artifact_query
@@ -331,7 +337,8 @@ def execute_published_metric_query(
         )
         return execute_metric_artifact_query(
             query,
-            semantic_tools=SimpleNamespace(runtime=DosiRuntime(config)),
+            semantic_tools=semantic_tools,
+            snapshot_runtime=DosiRuntime(config),
             db_tool=db_tool,
             project_root=root,
             params=params,
@@ -411,10 +418,9 @@ class MetricArtifactToolsMixin:
     ) -> FuncToolResult:
         """Save a report using ONE existing metric, never authored SQL.
 
-        query: metric {path, name}, dimensions, time_start/time_end,
+        query: metric {name}, dimensions, time_start/time_end,
         time_granularity, filters [{dimension, op, value}], order_by, limit,
-        metric_params. The metric {path, name} must match the indexed knowledge-base
-        subject identity from list_metrics or get_metric. Use get_metric to inspect capabilities first.
+        metric_params. The engine resolves the subject path from the full metric name. Use get_metric to inspect capabilities first.
         Returns complete-result data_ref, columns and a small row preview.
         """
         return self._save_metric_artifact(name, query, goal, hypothesis, caveats, None, None, report_slug)
@@ -436,8 +442,7 @@ class MetricArtifactToolsMixin:
         Same query fields as save_metric_query. Bind value fields with
         {"param": "start_date"}; params declares name/type/required; sample_params
         supplies typed trial values. Metric names and dimensions cannot be bound.
-        The metric {path, name} must match the indexed knowledge-base subject
-        identity from list_metrics or get_metric.
+        The engine resolves the subject path from the full metric name.
         """
         return self._save_metric_artifact(name, query, goal, hypothesis, caveats, params, sample_params, dashboard_slug)
 

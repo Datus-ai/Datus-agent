@@ -183,7 +183,21 @@ class ConfigurableAgenticNode(AgenticNode):
             raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Configurable agent definition was not found.")
         if tools:
             raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Select configurable tools through AgentSpec.")
+        from datus.configuration.agent_names import validate_agent_names
+
         self.spec = self.definition.spec
+        plugin = self.definition.plugin
+        validate_agent_names(
+            agent_config,
+            {
+                self.configured_node_name: {
+                    "node_class": "configurable",
+                    "tools": self.spec.tools,
+                    "skills": self.spec.skills,
+                }
+            },
+            plugin_tools=[tool.tool_id for tool in plugin.tool_definitions] if plugin else (),
+        )
         self._uses_semantic_authoring = requests_semantic_authoring(self.spec.tools)
         self._semantic_authoring_session: SemanticAuthoringSession | None = None
         self.semantic_plan_file_tool: SemanticPlanFileTools | None = None
@@ -287,30 +301,22 @@ class ConfigurableAgenticNode(AgenticNode):
         return f"{self.get_node_class_name()}_system"
 
     def _get_required_skills(self) -> list[str]:
-        return ["dosi-semantic-authoring"] if self._uses_semantic_authoring else []
+        return ["dosi-modeling"] if self._uses_semantic_authoring else []
 
-    def _required_skill_agent(self, skill_name: str) -> str:
-        if self._uses_semantic_authoring and skill_name == "dosi-semantic-authoring":
+    def _required_skill_agent_class(self, skill_name: str) -> str:
+        if self._uses_semantic_authoring and skill_name == "dosi-modeling":
             return "semantic_modeling"
-        return super()._required_skill_agent(skill_name)
+        return super()._required_skill_agent_class(skill_name)
 
     def _render_required_skill_content(self, skill_name: str, content: str) -> str:
-        from datus.agent.node.semantic_authoring import prepare_authoring_references, render_required_authoring_skill
+        from datus.agent.node.semantic_authoring import render_required_authoring_skill
 
-        if not self._uses_semantic_authoring:
-            return super()._render_required_skill_content(skill_name, content)
-        data_dir = self._resolve_session_data_dir()
-        if not data_dir:
-            raise DatusException(ErrorCode.STORAGE_FAILED, message="Session data directory is unavailable")
-        reference_dir = prepare_authoring_references(Path(data_dir) / "semantic_authoring")
+        content = super()._render_required_skill_content(skill_name, content)
+        if not self._uses_semantic_authoring and not self._get_required_skills():
+            return content
         skill = self.skill_manager.get_skill(skill_name)
-        self.execution_scope.host_read_roots += (reference_dir, skill.location.resolve())
-        return render_required_authoring_skill(
-            skill_name,
-            super()._render_required_skill_content(skill_name, content),
-            include_osi_core=True,
-            reference_dir=reference_dir,
-        )
+        self.execution_scope.host_read_roots += (skill.location.resolve(),)
+        return render_required_authoring_skill(skill_name, content)
 
     def _get_database_skill_candidates(self) -> list[str]:
         if self._uses_semantic_authoring:
@@ -328,11 +334,13 @@ class ConfigurableAgenticNode(AgenticNode):
     def _finalize_system_prompt(self, base_prompt: str, memory_node_name_override: str | None = None) -> str:
         # Business project files, memory and unrelated plugin context are not
         # read implicitly. Skill metadata is controlled by the selected names.
-        prompt = self._inject_runtime_context(base_prompt)
-        if self._uses_semantic_authoring:
-            prompt = self._inject_required_skills(prompt)
+        from datus.prompts.skill_contract import SKILL_CONTRACT
+
+        prompt = self._inject_required_skills(self._inject_runtime_context(base_prompt))
         if self._active_skills:
             prompt += "\n\n" + self._get_available_skills_context()
+        if self._active_skills or self._host_injected_skills:
+            prompt += "\n\n" + SKILL_CONTRACT
         return self._inject_response_language(prompt)
 
     def _system_prompt_snapshot_meta(self, prompt_version: str | None) -> dict[str, str]:
@@ -603,7 +611,8 @@ class ConfigurableAgenticNode(AgenticNode):
             self.semantic_tools = None
             self.filesystem_func_tool = None
             self._tool_set = self.tool_set_class(self)
-            self._native_tools = self._tool_set.select(self.spec.tools)
+        if self._tool_set is not None:
+            self._native_tools = await self._tool_set.refresh(self.spec.tools)
             self._native_scope_identity = identity
 
     async def _retire_database_tools(self, *, authoring_session: SemanticAuthoringSession | None = None) -> None:
@@ -878,11 +887,7 @@ class ConfigurableAgenticNode(AgenticNode):
         candidates = (
             [identity for identity in selected if identity in AUTHORING_MUTATION_TOOL_IDS]
             if write
-            else [
-                identity
-                for identity in selected
-                if identity.split(".", 1)[-1] in AUTHORING_TOOL_NAMES or identity == "semantic_tools.validate_semantic"
-            ]
+            else [identity for identity in selected if identity.split(".", 1)[-1] in AUTHORING_TOOL_NAMES]
         )
         if not candidates:
             raise PermissionError(
@@ -1161,7 +1166,6 @@ class ConfigurableAgenticNode(AgenticNode):
             result.__pydantic_extra__ = {
                 **(result.__pydantic_extra__ or {}),
                 "semantic_models": [completed["semantic_model_file"]],
-                "business_validation": completed["business_validation"],
             }
         elif state.artifact_snapshot_path or not session._reconciled_sha256:
             raise RuntimeError("Complete semantic authoring through the host before returning success")

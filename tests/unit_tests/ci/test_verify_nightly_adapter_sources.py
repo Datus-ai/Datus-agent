@@ -365,7 +365,13 @@ def test_verify_dosi_runtime_imports_requires_engine_contract(monkeypatch):
         "datus.tools.semantic_tools.dosi": SimpleNamespace(),
     }
     monkeypatch.setattr(verify_sources.importlib, "import_module", modules.__getitem__)
-    assert verify_sources.verify_dosi_runtime_imports() == ["dosi-engine is missing render_datus_authoring_spec"]
+    assert verify_sources.verify_dosi_runtime_imports() == [
+        "dosi-engine is missing Workspace",
+        "dosi-engine is missing ToolContext",
+    ]
+    modules["dosi_engine"].Workspace = object()
+    modules["dosi_engine"].ToolContext = object()
+    assert verify_sources.verify_dosi_runtime_imports() == []
 
 
 def test_verify_storage_adapter_imports_requires_shared_contract(monkeypatch):

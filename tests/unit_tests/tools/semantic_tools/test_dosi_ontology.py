@@ -6,7 +6,6 @@
 
 import os
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +25,6 @@ from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from tests.unit_tests.tools.semantic_tools.dosi_fakes import (
     ONTOLOGY_CATALOG,
-    ONTOLOGY_PATHS,
     FakeEngine,
     FakeOntologyEngine,
     QueryError,
@@ -87,33 +85,6 @@ def _layout(tmp_path, models=("aviation",), ontologies=("aviation",), datasource
                 )
             )
     return models_dir, ontology_dir
-
-
-@pytest.mark.asyncio
-async def test_select_passes_same_bound_policy_to_probe_and_execution(tmp_path, ontology_binding, monkeypatch):
-    models, ontologies = _layout(tmp_path)
-    bound = SimpleNamespace(snapshot_json='{"version":"v1"}', context_json='{"datasource":"flights_db"}')
-    bindings, calls = [], []
-
-    def provider():
-        bindings.append(bound)
-        return bound
-
-    for name in ("compile_select", "select"):
-        original = getattr(FakeOntologyEngine, name)
-
-        def protected(self, *args, _name=name, _original=original, policy=None, policy_required=False, **kwargs):
-            calls.append((_name, policy, policy_required))
-            return _original(self, *args, **kwargs)
-
-        monkeypatch.setattr(FakeOntologyEngine, name, protected)
-    runtime = DosiRuntime(
-        DosiConfig(semantic_models_path=str(models), ontology_dir=str(ontologies)), read_policy_provider=provider
-    )
-    await runtime.select(from_concept="FlightAlert", fields=["FlightAlert.id"], order_by=["FlightAlert.id"])
-    assert bindings == [bound]
-    assert {name for name, _, _ in calls} == {"compile_select", "select"}
-    assert all(policy is bound and required for _, policy, required in calls)
 
 
 def _distinct_metrics_per_model(monkeypatch):
@@ -493,9 +464,6 @@ class TestMappingDocuments:
         (ontology_dir / "mini.yaml").write_text(INLINE_MAPPING_YAML)
         runtime = _runtime(tmp_path / "subject" / "semantic_models" / "flights_db", ontology_dir)
         assert runtime.has_ontology() is True
-        [info] = runtime.ontology_info()
-        assert info["mappings"] == ["aviation_mapping"]
-        assert info["model_file"] == str(ontology_dir / "mini.yaml")
 
     def test_an_older_binding_names_the_upgrade(self, tmp_path, ontology_binding, monkeypatch):
         models_dir, ontology_dir = _mapping_layout(tmp_path)
@@ -516,12 +484,9 @@ class TestMappingDocuments:
 
 
 class TestRuntimeOntology:
-    def test_has_ontology_and_info(self, tmp_path, ontology_binding):
+    def test_has_ontology(self, tmp_path, ontology_binding):
         runtime = _runtime(*_layout(tmp_path))
         assert runtime.has_ontology() is True
-        [info] = runtime.ontology_info()
-        assert info["name"] == "Aviation"
-        assert info["model_file"].endswith("aviation.yaml")
 
     def test_no_ontology(self, tmp_path, ontology_binding):
         runtime = _runtime(*_layout(tmp_path, ontologies=()))
@@ -582,14 +547,7 @@ class TestRuntimeOntology:
         assert "FlightAlert" in excinfo.value.payload.candidates
 
     @pytest.mark.asyncio
-    async def test_concept_paths(self, tmp_path, ontology_binding):
-        runtime = _runtime(*_layout(tmp_path))
-        result = await runtime.concept_paths("Flight", "Airport")
-        assert result == ONTOLOGY_PATHS
-        assert FakeEngine.instances[-1].paths_calls == [("Flight", "Airport")]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("call", ["catalog", "concept", "paths"])
+    @pytest.mark.parametrize("call", ["catalog", "concept"])
     async def test_ontology_calls_require_an_ontology(self, tmp_path, ontology_binding, call):
         runtime = _runtime(*_layout(tmp_path, ontologies=()))
         with pytest.raises(SemanticCoreException, match="no ontology is loaded"):
@@ -597,72 +555,12 @@ class TestRuntimeOntology:
                 await runtime.describe()
             elif call == "concept":
                 await runtime.describe("Flight")
-            else:
-                await runtime.concept_paths("Flight", "Airport")
 
     @pytest.mark.asyncio
     async def test_ontology_calls_require_a_capable_binding(self, tmp_path, legacy_binding):
         runtime = _runtime(*_layout(tmp_path))
         with pytest.raises(SemanticCoreException, match="cannot describe ontologies"):
             await runtime.describe()
-
-    @pytest.mark.asyncio
-    async def test_select_builds_a_detail_query(self, tmp_path, ontology_binding):
-        runtime = _runtime(*_layout(tmp_path))
-        result = await runtime.select(
-            from_concept="FlightAlert",
-            fields=["FlightAlert.id", "FlightAlert.priority"],
-            where="FlightAlert.status = 'OPEN'",
-            order_by=["-FlightAlert.id"],
-            limit=10,
-        )
-        [call] = FakeEngine.instances[-1].select_calls
-        assert call["query"] == {
-            "from": "FlightAlert",
-            "fields": ["FlightAlert.id", "FlightAlert.priority"],
-            "where_sql": "FlightAlert.status = 'OPEN'",
-            # Ordered by the requested path, which the engine names ``alert_id``.
-            "order_by": [{"key": "alert_id", "desc": True}],
-            "limit": 10,
-        }
-        [probe] = FakeEngine.instances[-1].compile_select_calls
-        assert "order_by" not in probe["query"] and "limit" not in probe["query"]
-        # Output columns carry the requested spelling; the SQL keeps the engine's aliases.
-        assert result.columns == ["FlightAlert.id", "FlightAlert.priority"]
-        assert result.data == [
-            {"FlightAlert.id": "A007", "FlightAlert.priority": "P1"},
-            {"FlightAlert.id": "A011", "FlightAlert.priority": "P1"},
-        ]
-        assert result.metadata["row_count"] == 2
-        assert result.metadata["requested_columns"][0] == {"requested": "FlightAlert.id", "column": "alert_id"}
-
-    @pytest.mark.asyncio
-    async def test_select_preserves_execution_diagnostics(self, tmp_path, ontology_binding, monkeypatch):
-        info = [{"query_execution_id": "athena-1", "state": "SUCCEEDED"}]
-        original = FakeOntologyEngine.select
-
-        def select(self, *args, **kwargs):
-            return {**original(self, *args, **kwargs), "execution_info": info}
-
-        monkeypatch.setattr(FakeOntologyEngine, "select", select)
-        runtime = _runtime(*_layout(tmp_path))
-        result = await runtime.select(from_concept="FlightAlert", fields=["FlightAlert.id"])
-        assert result.metadata["execution_info"] == info
-
-    @pytest.mark.asyncio
-    async def test_select_failure_preserves_execution_diagnostics(self, tmp_path, ontology_binding, monkeypatch):
-        info = [{"statement_id": "redshift-1", "cancellation_confirmed": False}]
-        error = ontology_binding.ExecuteError("deadline exceeded", code="timeout")
-        error.execution_info = info
-
-        def select(self, *args, **kwargs):
-            raise error
-
-        monkeypatch.setattr(FakeOntologyEngine, "select", select)
-        runtime = _runtime(*_layout(tmp_path))
-        with pytest.raises(SemanticCoreException) as caught:
-            await runtime.select(from_concept="FlightAlert", fields=["FlightAlert.id"])
-        assert caught.value.execution_info == info
 
     @pytest.mark.parametrize(
         "result, expected_columns, expected_rows",
@@ -725,64 +623,6 @@ class TestRuntimeOntology:
         columns, rows = DosiRuntime._label_requested_columns(result, ["carriers", "flights"])
         assert columns == expected_columns
         assert rows == expected_rows
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "order_by, expected",
-        [
-            (["priority"], [{"key": "priority", "desc": False}]),
-            (["-FlightAlert.created_at"], [{"key": "FlightAlert.created_at", "desc": True}]),
-        ],
-    )
-    async def test_select_order_keys_that_are_not_requested_paths_are_untouched(
-        self, tmp_path, ontology_binding, order_by, expected
-    ):
-        runtime = _runtime(*_layout(tmp_path))
-        await runtime.select(from_concept="FlightAlert", fields=["FlightAlert.id"], order_by=order_by)
-        engine = FakeEngine.instances[-1]
-        assert engine.select_calls[0]["query"]["order_by"] == expected
-        assert engine.compile_select_calls == []
-
-    @pytest.mark.asyncio
-    async def test_select_order_translation_failure_defers_to_the_real_call(
-        self, tmp_path, ontology_binding, monkeypatch
-    ):
-        runtime = _runtime(*_layout(tmp_path))
-
-        def failing_compile(engine, query, **kwargs):
-            raise QueryError("boom", code="unknown_dataset")
-
-        monkeypatch.setattr(FakeOntologyEngine, "compile_select", failing_compile)
-        await runtime.select(from_concept="FlightAlert", fields=["FlightAlert.id"], order_by=["FlightAlert.id"])
-        query = FakeEngine.instances[-1].select_calls[0]["query"]
-        assert query["order_by"] == [{"key": "FlightAlert.id", "desc": False}]
-
-    @pytest.mark.asyncio
-    async def test_select_value_not_in_domain_keeps_violations(self, tmp_path, ontology_binding, monkeypatch):
-        runtime = _runtime(*_layout(tmp_path))
-        error = QueryError(
-            '"unresolved" is not a value of FlightAlert.status',
-            code="value_not_in_domain",
-            candidates=["OPEN", "RESOLVED"],
-        )
-        error.violations = [
-            {"reference": "FlightAlert.status", "literal": "unresolved", "allowed": ["OPEN", "RESOLVED"]}
-        ]
-
-        def failing_select(engine, query, **kwargs):
-            raise error
-
-        monkeypatch.setattr(FakeOntologyEngine, "select", failing_select)
-        with pytest.raises(SemanticValidationException) as excinfo:
-            await runtime.select(
-                from_concept="FlightAlert",
-                fields=["FlightAlert.id"],
-                where="FlightAlert.status = 'unresolved'",
-            )
-        payload = excinfo.value.payload
-        assert payload.code == "value_not_in_domain"
-        assert payload.detail["violations"][0]["allowed"] == ["OPEN", "RESOLVED"]
-        assert payload.candidates == ["OPEN", "RESOLVED"]
 
     @pytest.mark.asyncio
     async def test_concept_time_dimension_receives_the_grain(self, tmp_path, ontology_binding):

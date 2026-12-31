@@ -13,16 +13,21 @@ import json
 from pathlib import Path
 
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
+from datus.tools.registry.dosi_catalog import dosi_capabilities
 from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, _matches, _provider_tools, resolve_tools
 
 BASELINE_PATH = Path(__file__).with_name("subagent_policy_contracts.json")
 
 
 def current_policy_contracts() -> dict[str, dict[str, str]]:
-    """Inspect raw declarations before runtime filtering can hide stale entries."""
+    """Inspect raw declarations before runtime filtering can hide stale entries.
+
+    The engine's tools are checked and left out: a new one of a group needs no change here.
+    """
     contracts = {}
+    engine = set(dosi_capabilities())
     for kind, policy in SUBAGENT_POLICIES.items():
-        providers = set(_provider_tools(kind))
+        providers = set(_provider_tools())
         selected = set()
         for pattern in policy.tools:
             matched = {tool for tool in providers if _matches(tool, (pattern,))}
@@ -35,7 +40,7 @@ def current_policy_contracts() -> dict[str, dict[str, str]]:
         rejected = selected - set(resolve_tools(kind, selected))
         if rejected:
             raise ValueError(f"{kind}: tool access violates the type policy: {', '.join(sorted(rejected))}")
-        contracts[kind] = {tool: TOOL_CAPABILITIES[tool].access for tool in sorted(selected)}
+        contracts[kind] = {tool: TOOL_CAPABILITIES[tool].access for tool in sorted(selected - engine)}
     return contracts
 
 

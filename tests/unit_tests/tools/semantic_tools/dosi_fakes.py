@@ -730,7 +730,6 @@ def default_validate(model_text: str, metric_names: Optional[List[str]] = None) 
         "compile_errors": [],
         "compiled_metrics": compiled_metrics,
         "compiled_metric_digests": {row["name"]: f"sha256:{row['name']}" for row in compiled_metrics},
-        "contract_digest": "sha256:" + "a" * 64,
     }
 
 

@@ -123,7 +123,7 @@ def describe(store: DecisionFiles, code: str, model: bytes, as_of: str, *, sourc
             if not read.get("query"):
                 raise ValueError(f"Could not plan metric {read['metric']}.")
             engine.compile(read["query"], dialect=dialect)
-        if store.scope and store.scope.effective.metrics:
+        if store.scope and (store.scope.effective.metrics or store.scope.effective.subjects_by_datasource is not None):
             semantic = SemanticTools(
                 store.config,
                 sub_agent_name=store.scope.name,
@@ -132,7 +132,9 @@ def describe(store: DecisionFiles, code: str, model: bytes, as_of: str, *, sourc
                 runtime_db_context_provider=lambda: {"datasource": source_name},
             )
             with store.scope.activate():
-                denied = semantic._check_metric_scope([read["metric"] for read in view["reads"]["metrics"]])
+                denied = semantic._check_metric_scope(
+                    [read["metric"] for read in view["reads"]["metrics"]], model_path=snapshot
+                )
             if denied:
                 raise ValueError(denied.error)
         dataset = engine.dataset(view["subject"])

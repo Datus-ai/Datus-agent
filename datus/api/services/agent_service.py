@@ -15,6 +15,7 @@ from datus.agent.node.node_factory import supports_interactive_plan_mode
 from datus.api.models.agent_models import CreateAgentInput, EditAgentInput
 from datus.api.models.base_models import Result
 from datus.configuration.agent_config import AgentConfig
+from datus.configuration.agent_names import invalid_agent_names
 from datus.prompts.prompt_manager import PromptManager
 from datus.schemas.artifact_manifest import ARTIFACT_SLUG_RE
 from datus.tools.func_tool.context_search import ContextSearchTools
@@ -26,6 +27,7 @@ from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTool
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.func_tool.sub_agent_task_tool import BUILTIN_SUBAGENT_DESCRIPTIONS
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, DOSI_ONTOLOGY_GROUPS, dosi_tool_ids
 from datus.tools.registry.subagent_policy import ASK_METRICS_DEFAULT_TOOLS, GEN_SQL_DEFAULT_TOOLS, tool_reference
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
 from datus.utils.loggings import get_logger
@@ -36,10 +38,7 @@ logger = get_logger(__name__)
 # Valid tool categories and their methods, derived from tool classes in datus-agent.
 # Matches GenSQLAgenticNode._setup_tool_pattern() categories.
 
-_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {
-    "get_query_metrics_result",
-    "list_existing_osi_semantic_models",
-}
+_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {"list_existing_osi_semantic_models"}
 
 VALID_TOOL_METHODS: dict[str, set[str]] = {
     "db_tools": set(DBFuncTool.all_tools_name()),
@@ -152,13 +151,7 @@ SUBAGENT_TOOL_REFERENCE: dict[str, dict[str, Any]] = {
     "analytics_builder": tool_reference("analytics_builder"),
     "chat": {
         "default_tools": [
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.get_query_metrics_result",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS),
             "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
@@ -188,15 +181,9 @@ SUBAGENT_TOOL_REFERENCE: dict[str, dict[str, Any]] = {
     },
     "ontology_analyst": {
         "default_tools": [
-            "semantic_tools.describe_concept",
-            "semantic_tools.find_concept_paths",
-            "semantic_tools.select_records",
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.query_metrics",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_ONTOLOGY_GROUPS),
             "context_search_tools.search_metrics",
+            "filesystem_tools.read_file",
         ],
         "tool_types": _build_tool_types("ontology_analyst"),
     },
@@ -543,36 +530,13 @@ def _file_mtime_iso(path: Path) -> Optional[str]:
 
 
 def _validate_tools(tools: list[str]) -> list[str]:
-    """Validate tool patterns and return list of invalid ones.
+    return [name for name in tools if invalid_agent_names(None, {"agent": {"tools": name}})]
 
-    Valid formats:
-      - "db_tools"              (exact category)
-      - "db_tools.*"            (wildcard — all methods in category)
-      - "db_tools.list_tables"  (specific method)
-    """
-    invalid = []
-    for pattern in tools:
-        pattern = pattern.strip()
-        if not pattern:
-            continue
-        # Exact category match: "db_tools"
-        if pattern in VALID_TOOL_CATEGORIES:
-            continue
-        if "." in pattern:
-            category, method = pattern.split(".", 1)
-            if category not in VALID_TOOL_CATEGORIES:
-                invalid.append(pattern)
-                continue
-            # Wildcard: "db_tools.*"
-            if method == "*":
-                continue
-            # Specific method: "db_tools.list_tables"
-            if method not in VALID_TOOL_METHODS[category]:
-                invalid.append(pattern)
-                continue
-        else:
-            invalid.append(pattern)
-    return invalid
+
+def _invalid_agent(config: AgentConfig, name: str, node: dict) -> Result | None:
+    if errors := invalid_agent_names(config, {name: node}):
+        return Result(success=False, errorCode="INVALID_TOOLS", errorMessage="; ".join(errors))
+    return None
 
 
 def _validate_tools_for_agent_type(tools: list[str], agent_type: str) -> list[str]:
@@ -807,6 +771,8 @@ class AgentService:
         if not agent:
             return Result(success=False, errorCode="AGENT_NOT_FOUND", errorMessage=f"Agent '{agent_id}' not found")
 
+        if error := _invalid_agent(agent_config, agent_id, agent):
+            return error
         agent_type = agent.get("type", "gen_sql")
         created_at = _normalize_created_at(agent.get("created_at"))
         if not created_at:
@@ -906,15 +872,9 @@ class AgentService:
         except ValueError as exc:
             return Result(success=False, errorCode="INVALID_AGENT_TYPE", errorMessage=str(exc))
 
-        # Validate tools
+        if error := _invalid_agent(agent_config, request.name, request.model_dump()):
+            return error
         if request.tools:
-            invalid = _validate_tools(request.tools)
-            if invalid:
-                return Result(
-                    success=False,
-                    errorCode="INVALID_TOOLS",
-                    errorMessage=f"Invalid tool(s): {', '.join(invalid)}. Valid categories: {', '.join(sorted(VALID_TOOL_CATEGORIES))}",
-                )
             forbidden = _validate_tools_for_agent_type(request.tools, request.type or "")
             if forbidden:
                 return Result(
@@ -963,6 +923,10 @@ class AgentService:
             "rules": request.rules or [],
             "created_at": _utc_now_iso(),
         }
+        if request.skills:
+            agent_entry["skills"] = _format_csv(request.skills)
+        if request.permissions:
+            agent_entry["permissions"] = request.permissions
         # Bind the subagent to the active datasource (mirrors the wizard so
         # ``SubAgentConfig.is_in_datasource`` can gate task delegation at runtime).
         # ``request.datasource_id`` wins when set, then ``datasource_name``;
@@ -1072,16 +1036,6 @@ class AgentService:
     ) -> Result[dict]:
         """Edit an existing custom sub-agent."""
 
-        # Validate tool syntax up-front (doesn't need the agent record).
-        if request.tools:
-            invalid = _validate_tools(request.tools)
-            if invalid:
-                return Result(
-                    success=False,
-                    errorCode="INVALID_TOOLS",
-                    errorMessage=f"Invalid tool(s): {', '.join(invalid)}. Valid categories: {', '.join(sorted(VALID_TOOL_CATEGORIES))}",
-                )
-
         # Find the agent (dict keyed by name, treated as id)
         agentic_nodes = agent_config.agentic_nodes or {}
         if request.id not in agentic_nodes:
@@ -1092,6 +1046,8 @@ class AgentService:
             )
 
         agent = agentic_nodes[request.id]
+        if error := _invalid_agent(agent_config, request.id, {**agent, **request.model_dump(exclude_none=True)}):
+            return error
 
         # Per-agent-type allowlist runs after the lookup so we know the
         # bound type. ask_* must stay read-only — reject any tool that
@@ -1142,6 +1098,8 @@ class AgentService:
         # ``GenSQLAgenticNode.setup_tools`` (which calls ``str.split(",")``).
         if "tools" in update_data:
             update_data["tools"] = _format_csv(update_data["tools"])
+        if "skills" in update_data:
+            update_data["skills"] = _format_csv(update_data["skills"])
 
         # The API ``catalogs`` field maps to ``scoped_context.tables`` — that's
         # the runtime-honored key consumed by

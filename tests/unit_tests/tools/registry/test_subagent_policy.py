@@ -4,7 +4,8 @@ import pytest
 
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES, tool_capability
 from datus.tools.registry.contracts import ToolCapability
-from datus.tools.registry.subagent_policy import builtin_tools, resolve_tools, tool_reference
+from datus.tools.registry.dosi_catalog import dosi_tools
+from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, builtin_tools, resolve_tools, tool_reference
 
 
 def test_builder_and_explorer_share_read_only_semantic_tools():
@@ -13,7 +14,7 @@ def test_builder_and_explorer_share_read_only_semantic_tools():
     assert builder == explorer
     assert builder
     assert all(tool_capability(tool).access == "read" for tool in builder)
-    assert "semantic_tools.validate_semantic" not in builder
+    assert "semantic_tools.validate" not in builder
     assert "filesystem_tools.write_file" in builtin_tools("analytics_builder")
     assert "filesystem_tools.write_file" not in builtin_tools("analytics_explorer")
 
@@ -22,12 +23,16 @@ def test_builder_and_explorer_share_read_only_semantic_tools():
 def test_semantic_catalog_matches_the_node_provider(kind):
     from datus.tools.func_tool.semantic_tools import SemanticTools
 
-    available = set(SemanticTools.all_tools_name())
-    if kind.startswith("analytics_"):
-        available.add("get_query_metrics_result")
     catalog = set(tool_reference(kind)["tool_types"]["semantic_tools"]["tools"])
-    assert catalog <= available
+    assert catalog <= set(SemanticTools.all_tools_name())
     assert "query_metrics" in catalog
+
+
+def test_an_agent_that_answers_from_metrics_has_no_tool_that_reads_other_data():
+    engine = {tool.tool_id: tool for tool in dosi_tools().values()}
+    defaults = {kind: [engine[tool] for tool in builtin_tools(kind) if tool in engine] for kind in SUBAGENT_POLICIES}
+    assert defaults["ask_metrics"] and not any(tool.exceeds_metrics for tool in defaults["ask_metrics"])
+    assert any(tool.exceeds_metrics for tool in defaults["analytics_explorer"])
 
 
 def test_legacy_sql_keeps_the_full_semantic_provider():
@@ -51,7 +56,7 @@ def test_unknown_or_changed_contract_does_not_gain_read_access(monkeypatch, kind
 
 
 def test_direct_call_eligibility_does_not_gate_agent_tools():
-    tool = "semantic_tools.validate_semantic"
+    tool = "semantic_tools.validate"
     assert tool_capability(tool).direct_call is False
     assert resolve_tools("gen_sql", [tool]) == [tool]
     assert resolve_tools("analytics_builder", [tool]) == []

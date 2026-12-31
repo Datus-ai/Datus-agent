@@ -8,13 +8,9 @@ Hosts supply independent context, artifact output and session roots.
 from typing import ClassVar, Optional
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
-from datus.agent.node.stream_run_context import StreamRunContext
-from datus.tools.func_tool.base import trans_to_function_tool
-from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_definition
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS
 from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, builtin_tools, resolve_tools
-from datus.tools.semantic_tools.dosi.engine import datasource_has_ontology
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -32,6 +28,7 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "analytics_explorer"
+    SEMANTIC_TOOL_GROUPS: ClassVar[tuple[str, ...]] = DOSI_ONTOLOGY_GROUPS
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
 
     def __init__(self, *args, node_name: Optional[str] = None, **kwargs):
@@ -56,80 +53,32 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
         supported = {pattern.split(".", 1)[0] for pattern in SUBAGENT_POLICIES[self.NODE_NAME].tools}
         return ((super()._selected_tool_families() or set()) & supported) | {"skills"}
 
-    def _setup_semantic_tools(self) -> None:
-        super()._setup_semantic_tools()
-        if self.semantic_tools is not None:
-            # Metric queries can target a different datasource with its own ontology.
-            self.semantic_tools.ontology_enabled = True
-
-    def _active_datasource_has_ontology(self) -> bool:
-        datasource = self._semantic_runtime_db_context().get("datasource") or self.agent_config.current_datasource
-        if not datasource:
-            return False
-        try:
-            paths = self.agent_config.path_manager
-            return datasource_has_ontology(
-                str(paths.semantic_models_dir / datasource),
-                str(paths.ontology_dir),
-                path_allowed=self._allows_semantic_inventory_path,
-            )
-        except (OSError, SemanticCoreException) as exc:
-            logger.debug("Ontology discovery failed for %r: %s", datasource, exc)
-            return False
-
-    def _available_ontology_tool_names(self) -> list[str]:
-        if self.semantic_tools is None:
-            return []
-        allowed = resolve_tools(
-            self.NODE_NAME,
-            (f"semantic_tools.{name}" for name in SemanticTools.ONTOLOGY_TOOL_NAMES),
-            configured=self.node_config.get("tools") or "",
-        )
-        if not allowed or not self._active_datasource_has_ontology():
-            return []
-        return [tool_id.split(".", 1)[1] for tool_id in allowed]
-
-    def _available_semantic_tools(self) -> list:
-        allowed = self._available_ontology_tool_names()
-        return [
-            tool
-            for tool in super()._available_semantic_tools()
-            if tool.name not in SemanticTools.ONTOLOGY_TOOL_NAMES or tool.name in allowed
-        ]
-
-    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        super()._refresh_turn_tools(ctx)
-        available = self._available_ontology_tool_names()
-        mounted = self._visible_tool_names().intersection(SemanticTools.ONTOLOGY_TOOL_NAMES)
-        added = [
-            trans_to_function_tool(getattr(self.semantic_tools, name)) for name in available if name not in mounted
-        ]
-        self._apply_turn_tool_changes(mounted.difference(available), added)
-
-    def _available_context_search_tools(self) -> list:
-        # Availability can change between turns. Filter at discovery as well
-        # as rebuild so lazy prompt refresh cannot widen the host's selection.
-        tools = super()._available_context_search_tools()
-        definitions = [tool_definition(tool) for tool in tools]
-        allowed = set(
+    def _allowed_tool_ids(self, definitions: list) -> set:
+        return set(
             resolve_tools(
                 self.NODE_NAME,
                 (definition.tool_id for definition in definitions),
                 configured=self.node_config.get("tools") or "",
             )
         )
+
+    def _allowed_by_type(self, tools: list) -> list:
+        # Availability can change between turns. Filter at discovery as well
+        # as rebuild so lazy prompt refresh cannot widen the host's selection.
+        definitions = [tool_definition(tool) for tool in tools]
+        allowed = self._allowed_tool_ids(definitions)
         return [tool for tool, definition in zip(tools, definitions) if definition.tool_id in allowed]
+
+    def _available_context_search_tools(self) -> list:
+        return self._allowed_by_type(super()._available_context_search_tools())
+
+    def _available_semantic_tools(self) -> list:
+        return self._allowed_by_type(super()._available_semantic_tools())
 
     def _rebuild_tools(self):
         super()._rebuild_tools()
         definitions = [tool_definition(tool) for tool in self.tools]
-        allowed = set(
-            resolve_tools(
-                self.NODE_NAME,
-                (definition.tool_id for definition in definitions),
-                configured=self.node_config.get("tools") or "",
-            )
-        )
+        allowed = self._allowed_tool_ids(definitions)
         self.tools = [
             tool
             for tool, definition in zip(self.tools, definitions)

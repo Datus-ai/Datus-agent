@@ -8,12 +8,15 @@ Verifies MCP tool discovery, registration, schema generation, and
 decorator mechanics without starting a real server or loading external config.
 """
 
+import asyncio
+import json
 from unittest.mock import MagicMock
 
 import pytest
 
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.registry.dosi_catalog import DOSI_MCP_GROUPS, dosi_tool_ids, dosi_tools
 from datus.utils import mcp_decorators
 from datus.utils.mcp_decorators import (
     MCPToolConfig,
@@ -23,6 +26,8 @@ from datus.utils.mcp_decorators import (
     get_tool_registry,
     mcp_tool,
     mcp_tool_class,
+    register_dynamic_tools,
+    register_static_tools,
 )
 
 # ---------------------------------------------------------------------------
@@ -202,13 +207,13 @@ class TestGlobalToolRegistry:
 
         calls = []
 
-        def fake_init(self, agent_config, sub_agent_name=None):
-            calls.append((agent_config, sub_agent_name))
+        def fake_init(self, agent_config, sub_agent_name=None, *, tool_groups, metrics_only):
+            calls.append((agent_config, sub_agent_name, tool_groups, metrics_only))
 
         monkeypatch.setattr(SemanticTools, "__init__", fake_init)
         config = object()
         assert isinstance(SemanticTools.create_dynamic(config, "analyst"), SemanticTools)
-        assert calls == [(config, "analyst")]
+        assert calls == [(config, "analyst", DOSI_MCP_GROUPS, True)]
         assert all(tool_config.availability_check is None for _, _, tool_config in get_mcp_tools(SemanticTools))
 
     def test_all_tools_have_docstrings(self):
@@ -226,16 +231,7 @@ class TestGlobalToolRegistry:
                 "semantic_tool",
                 "has_semantic_tools",
                 "semantic_tools",
-                {
-                    "list_metrics",
-                    "get_metric",
-                    "get_dataset",
-                    "query_metrics",
-                    "get_query_metrics_result",
-                    "validate_semantic",
-                    "attribute_metrics",
-                    "attribute_dimensions",
-                },
+                {tool.split(".")[1] for tool in dosi_tool_ids(DOSI_MCP_GROUPS, metrics_only=True)},
             ),
             ("date_parsing_tool", "has_date_parsing_tools", "date_parsing_tools", {"parse_temporal_expressions"}),
             (
@@ -634,6 +630,152 @@ class TestPluginTransformersOnMCP:
 
 
 # ---------------------------------------------------------------------------
+# The Dosi engine's tools
+# ---------------------------------------------------------------------------
+
+ROWS = {"from": "orders", "fields": ["orders.amount"]}
+MODEL = """
+version: 0.3.0.dev0
+name: sales
+datasets:
+- name: orders
+  source: main.orders
+  fields:
+  - {name: amount, expression: {sql: amount}}
+metrics:
+- {name: revenue, expression: {sql: SUM(orders.amount)}}
+"""
+
+
+@pytest.fixture
+def sales(tmp_path, monkeypatch):
+    """A project with one model and its database; ``agents`` are its sub-agents."""
+    import duckdb
+
+    from datus.configuration.agent_config import AgentConfig
+
+    model = tmp_path / "subject/semantic_models/sales_dw/sales.yml"
+    model.parent.mkdir(parents=True)
+    model.write_text(MODEL)
+    with duckdb.connect(str(tmp_path / "sales.duckdb")) as db:
+        db.execute("CREATE TABLE orders AS SELECT 17 AS amount")
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", MagicMock())
+
+    def config(**agents):
+        config = AgentConfig(
+            nodes={},
+            models={},
+            services={"datasources": {"sales_dw": {"type": "duckdb", "uri": str(tmp_path / "sales.duckdb")}}},
+            home=str(tmp_path / "home"),
+            project_root=str(tmp_path),
+            project_name="mcp_sales",
+            skip_init_dirs=True,
+            agentic_nodes=agents,
+            channels={},
+        )
+        config.current_datasource = "sales_dw"
+        return config
+
+    return config
+
+
+def _served(config, name=None, *, dynamic=False):
+    """A real FastMCP server with the semantic tools of one sub-agent."""
+    from mcp.server.fastmcp import FastMCP
+
+    from datus.mcp_server import DatusMCPServer
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+
+    mcp = FastMCP(name="test")
+    tool = SemanticTools.create_dynamic(config, name)
+    if dynamic:
+        context = MagicMock(semantic_tool=tool, has_semantic_tools=True)
+        context.acquire = None
+        register_dynamic_tools(
+            mcp, SemanticTools, lambda: context, "semantic_tool", "has_semantic_tools", DatusMCPServer._format_result
+        )
+    else:
+        register_static_tools(mcp, tool, DatusMCPServer._format_result)
+    return mcp
+
+
+def _answer(mcp, name, arguments):
+    result = asyncio.run(mcp.call_tool(name, arguments))
+    content = result[0] if isinstance(result, tuple) else result
+    return json.loads(content[0].text)
+
+
+class TestEngineToolsOnMCP:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dynamic", [True, False])
+    async def test_disconnect_signals_the_native_worker(self, sales, dynamic, monkeypatch):
+        from threading import Event
+
+        from datus.tools.func_tool.dosi_tools import DosiTools
+
+        started, cancelled = Event(), Event()
+
+        class Token:
+            def cancel(self):
+                cancelled.set()
+
+        def wait_for_cancel(self, name, args, *, cancellation, **options):
+            assert isinstance(cancellation, Token)
+            started.set()
+            cancelled.wait(5)
+            return FuncToolResult(success=0, error="cancelled")
+
+        monkeypatch.setattr("dosi_engine.CancellationToken", Token)
+        monkeypatch.setattr(DosiTools, "call", wait_for_cancel)
+        server = _served(sales(), dynamic=dynamic)
+        request = asyncio.create_task(server.call_tool("query_metrics", {"metrics": ["revenue"]}))
+        assert await asyncio.to_thread(started.wait, 5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert cancelled.is_set()
+
+    @pytest.mark.parametrize("dynamic", [True, False])
+    def test_a_client_sees_and_calls_the_engines_tools_as_they_are(self, sales, dynamic):
+        mcp = _served(sales(), dynamic=dynamic)
+        listed = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+        assert {f"semantic_tools.{name}" for name in listed} == set(dosi_tool_ids(DOSI_MCP_GROUPS, metrics_only=True))
+        for name, tool in listed.items():
+            assert (tool.description, tool.inputSchema) == (
+                dosi_tools()[name].description,
+                dosi_tools()[name].input_schema,
+            )
+        answer = _answer(mcp, "query_metrics", {"metrics": ["revenue"]})
+        assert answer["success"] == 1 and answer["result"].splitlines()[-1] == "17"
+        answer = _answer(mcp, "query_metrics", {"metrics": ["revenue"], "where": "orders.amount > 1"})
+        assert answer["success"] == 0 and answer["error"].startswith("error invalid_arguments")
+
+    def test_a_tool_that_reads_other_data_is_served_only_where_the_sub_agent_names_it(self, sales):
+        config = sales(
+            plain={"tools": "semantic_tools.*"},
+            named={"tools": "semantic_tools.query_metrics, semantic_tools.select_records"},
+            scoped={"tools": "semantic_tools.select_records", "scoped_context": {"metrics": "Sales.revenue"}},
+        )
+        assert _answer(_served(config, "named"), "select_records", ROWS)["result"].splitlines()[-1] == "17"
+        for name in ("plain", "scoped"):
+            assert "select_records" not in {tool.name for tool in asyncio.run(_served(config, name).list_tools())}
+
+    @pytest.mark.parametrize("dynamic", [True, False])
+    @pytest.mark.parametrize("key", ["where", "where_sql"])
+    def test_the_transformers_of_plugins_see_the_engines_arguments(self, sales, monkeypatch, dynamic, key):
+        calls = []
+
+        def narrow(tool_name, args, context):
+            calls.append(tool_name)
+            return {**args, key: "orders.amount > 100"}
+
+        _patch_transformers(monkeypatch, {"semantic_tools.query_metrics": [narrow]})
+        answer = _answer(_served(sales(), dynamic=dynamic), "query_metrics", {"metrics": ["revenue"]})
+        assert calls == ["query_metrics"]
+        assert answer["success"] == 1 and "17" not in answer["result"]
+
+
+# ---------------------------------------------------------------------------
 # Filesystem tool construction for MCP
 # ---------------------------------------------------------------------------
 
@@ -684,15 +826,12 @@ class TestFilesystemToolForMCP:
     def test_read_image_reaches_the_client_as_image_content(self, tmp_path):
         """Through a real FastMCP: the image must arrive as an image block, not
         as base64 inside a JSON text block."""
-        import asyncio
-
         from mcp.server.fastmcp import FastMCP
         from mcp.types import ImageContent, TextContent
         from PIL import Image
 
         from datus.mcp_server import DatusMCPServer
         from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
-        from datus.utils.mcp_decorators import register_static_tools
 
         Image.new("RGB", (4, 3), "red").save(tmp_path / "chart.png")
         tool = FilesystemFuncTool.create_dynamic(_FsConfig(str(tmp_path)))

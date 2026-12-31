@@ -425,9 +425,7 @@ class TestCoerceUsesArg:
     @pytest.mark.parametrize(
         "bad_entry",
         [
-            {"name": "x"},  # missing path
             {"path": ["A"]},  # missing name
-            {"path": [], "name": "x"},  # empty path
             {"path": ["A"], "name": ""},  # empty name
             {"path": "A.B", "name": "x"},  # path is a string, not a list
         ],

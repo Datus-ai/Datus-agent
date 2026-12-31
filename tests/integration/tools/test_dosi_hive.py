@@ -10,8 +10,6 @@ The model's inline datasets keep the expected results independent of live data.
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 from pathlib import Path
@@ -19,8 +17,6 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-
-from datus.utils.query_result_text import parse_query_result_text
 
 pytestmark = pytest.mark.nightly
 
@@ -157,18 +153,15 @@ def hive_tool(tmp_path_factory):
     return tool, profile, model_dir
 
 
-def _rows(tool, result):
+def _rows(result):
     assert result.success == 1, result.error
-    parsed = parse_query_result_text(result.result)
-    assert parsed is not None and parsed.result_id, result.result
-    page = tool.get_query_metrics_result(parsed.result_id)
-    assert page.success == 1, page.error
-    return list(csv.DictReader(io.StringIO(page.result["csv"])))
+    rows = result.result["data"]
+    return [{name: "" if value is None else str(value) for name, value in row.items()} for row in rows]
 
 
 def test_native_hive_aggregates_and_ratio(hive_tool):
     tool, _, _ = hive_tool
-    rows = _rows(tool, tool.query_metrics(metrics=["order_count", "revenue", "unique_customers", "avg_order_value"]))
+    rows = _rows(tool.query_metrics(metrics=["order_count", "revenue", "unique_customers", "avg_order_value"]))
     assert len(rows) == 1
     assert int(rows[0]["order_count"]) == 4
     assert float(rows[0]["revenue"]) == 30.5
@@ -179,7 +172,6 @@ def test_native_hive_aggregates_and_ratio(hive_tool):
 def test_native_hive_unicode_filter_and_minmax(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(
-        tool,
         tool.query_metrics(
             metrics=["order_count", "revenue", "min_label", "max_label"],
             dimensions=["orders.label"],
@@ -202,7 +194,7 @@ def test_native_hive_unicode_filter_and_minmax(hive_tool):
 )
 def test_native_hive_negated_null_safe_filter(hive_tool, predicate):
     tool, _, _ = hive_tool
-    rows = _rows(tool, tool.query_metrics(metrics=["order_count"], where=predicate))
+    rows = _rows(tool.query_metrics(metrics=["order_count"], where=predicate))
     assert len(rows) == 1
     assert int(rows[0]["order_count"]) == 2
 
@@ -214,7 +206,7 @@ def test_native_hive_wall_clock_date_differences(hive_tool):
         (None, [1, 21, 1201, 4]),
         ("clock.started_at = CAST('2024-01-01 00:20:00' AS TIMESTAMP)", [0, 20, 1200, 1]),
     ]:
-        rows = _rows(tool, tool.query_metrics(metrics=metrics, where=predicate))
+        rows = _rows(tool.query_metrics(metrics=metrics, where=predicate))
         assert len(rows) == 1
         assert [int(rows[0][metric]) for metric in metrics] == expected
 
@@ -222,7 +214,6 @@ def test_native_hive_wall_clock_date_differences(hive_tool):
 def test_native_hive_month_and_time_range(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(
-        tool,
         tool.query_metrics(
             metrics=["order_count", "revenue"],
             dimensions=["orders.order_date"],
@@ -239,14 +230,13 @@ def test_native_hive_month_and_time_range(hive_tool):
 
 def test_native_hive_join_keeps_unmatched_orders(hive_tool):
     tool, _, _ = hive_tool
-    rows = _rows(tool, tool.query_metrics(metrics=["order_count"], dimensions=["customers.region"]))
+    rows = _rows(tool.query_metrics(metrics=["order_count"], dimensions=["customers.region"]))
     assert {row["region"]: int(row["order_count"]) for row in rows} == {"北区": 2, "南区": 1, "": 1}
 
 
 def test_native_hive_cumulative_window(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(
-        tool,
         tool.query_metrics(
             metrics=["running_revenue"],
             dimensions=["orders.order_date"],
@@ -260,7 +250,7 @@ def test_native_hive_cumulative_window(hive_tool):
 
 def test_native_hive_merges_metrics_from_different_datasets(hive_tool):
     tool, _, _ = hive_tool
-    rows = _rows(tool, tool.query_metrics(metrics=["order_count", "customer_count"], dimensions=["customers.region"]))
+    rows = _rows(tool.query_metrics(metrics=["order_count", "customer_count"], dimensions=["customers.region"]))
     assert {row["region"]: (int(row["order_count"]), int(row["customer_count"])) for row in rows} == {
         "北区": (2, 1),
         "南区": (1, 1),
@@ -271,7 +261,6 @@ def test_native_hive_merges_metrics_from_different_datasets(hive_tool):
 def test_native_hive_rolling_and_previous_period(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(
-        tool,
         tool.query_metrics(
             metrics=["rolling_revenue", "previous_revenue"],
             dimensions=["orders.order_date"],
@@ -323,7 +312,7 @@ def test_native_inceptor_system_varchar2_metrics(hive_tool):
         ],
     }
     (model_dir / "catalog.yaml").write_text(yaml.safe_dump(model))
-    rows = _rows(tool, tool.query_metrics(metrics=["catalog_count", "catalog_min", "catalog_max"]))
+    rows = _rows(tool.query_metrics(metrics=["catalog_count", "catalog_min", "catalog_max"]))
     assert len(rows) == 1
     assert int(rows[0]["catalog_count"]) > 0
     assert rows[0]["catalog_min"] and rows[0]["catalog_max"]

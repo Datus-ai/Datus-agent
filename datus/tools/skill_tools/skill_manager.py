@@ -235,7 +235,9 @@ class SkillManager:
         # Enforce ``allowed_agents`` scope unless an authoring workflow opts
         # out. Matches both the alias and the canonical class name so that
         # aliased subagents still satisfy class-level whitelists.
-        if check_scope and not skill.is_allowed_for(node_name, node_class):
+        from datus.tools.skill_tools.skill_config import _HOST_ALLOWED_AGENTS
+
+        if (check_scope or skill.name in _HOST_ALLOWED_AGENTS) and not skill.is_allowed_for(node_name, node_class):
             logger.warning(f"Skill '{skill_name}' is not available for agent '{node_name}'")
             return (
                 False,

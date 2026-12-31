@@ -474,3 +474,35 @@ def test_validated_labels_match_saved_files_and_manual_reads(store):
     assert json.loads(path.read_text())["labelsByLocale"]["en"] == saved["labels"]
     path.write_text(json.dumps({"defaultLocale": "en", "labelsByLocale": {"en": padded}}))
     assert store.read_files("stock")["labelsByLocale"]["en"] == saved["labels"]
+
+
+def test_decision_metric_scope_uses_the_bound_snapshot(store):
+    from contextlib import nullcontext
+
+    from datus.schemas.agent_models import ScopedContext
+    from datus.storage.metric.store import MetricRAG
+
+    path = store.root / "subject/semantic_models/retail/items.yml"
+    model = path.read_bytes()
+    path.write_bytes(model.replace(b"name: quantity", b"name: other"))
+    scope = ScopedContext(metrics="Inventory")
+    store.scope = SimpleNamespace(name="analyst", effective=scope, activate=nullcontext)
+    store.config.agentic_nodes["analyst"] = {"scoped_context": scope.model_dump()}
+    MetricRAG(store.config).upsert_batch(
+        [
+            {
+                "name": "quantity",
+                "subject_path": ["Inventory"],
+                "semantic_model_name": "inventory",
+                "description": "Quantity on hand",
+                "yaml_path": str(path),
+            }
+        ]
+    )
+    code = "decision stock for items\n  if quantity() < 10 then LOW\n  else OK\n"
+    view = decision.describe(store, code, model, "2026-01-01", source_name="retail")
+    assert view["decisionName"] == "stock"
+    scope.metrics = "Returns"
+    store.config.agentic_nodes["analyst"] = {"scoped_context": scope.model_dump()}
+    with pytest.raises(ValueError, match="metric scope"):
+        decision.describe(store, code, model, "2026-01-01", source_name="retail")

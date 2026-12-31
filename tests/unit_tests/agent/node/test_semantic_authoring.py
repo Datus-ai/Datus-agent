@@ -89,31 +89,16 @@ semantic_model:
     ]
 
 
-def test_dosi_prompt_uses_engine_owned_contract(monkeypatch):
-    from datus.tools.semantic_tools.dosi import authoring_spec, engine
+def test_dosi_prompt_and_snapshot_use_active_extension_version(monkeypatch):
+    from datus.tools.semantic_tools.dosi import engine
 
-    monkeypatch.setattr(authoring_spec, "compact_authoring_spec_text", lambda dialect: f"core dialect: {dialect}")
-    monkeypatch.setattr(authoring_spec, "authoring_overview_text", lambda: "engine contract")
     monkeypatch.setattr(engine, "datus_extension_version", lambda: "1.8")
     rendered = semantic_authoring.render_required_authoring_skill(
-        "dosi-semantic-authoring", 'extension version: "<datus_extension_version>"', include_osi_core=True
+        "dosi-modeling", 'extension version: "<datus_extension_version>"'
     )
-    assert 'extension version: "1.8"' in rendered
-    assert "core dialect: <osi_dialect>" in rendered
-    assert "engine contract" in rendered
-
-
-def test_dosi_prompt_snapshot_includes_engine_and_core_contract_digests(monkeypatch):
-    from datus.tools.semantic_tools.dosi import authoring_spec, engine
-
-    monkeypatch.setattr(authoring_spec, "authoring_spec_text", lambda dialect: f"core {dialect}")
-    monkeypatch.setattr(authoring_spec, "datus_extension_authoring_spec_digest", lambda: "sha256:contract")
-    monkeypatch.setattr(engine, "datus_extension_version", lambda: "1.8")
-    core_digest = hashlib.sha256(b"core <osi_dialect>").hexdigest()
+    assert rendered == 'extension version: "1.8"'
     assert semantic_authoring.authoring_prompt_snapshot_meta(_agent_config(), "semantic_modeling") == {
         "datus_extension_version": "1.8",
-        "datus_authoring_contract_digest": "sha256:contract",
-        "osi_core_authoring_spec_digest": f"sha256:{core_digest}",
     }
 
 
@@ -322,15 +307,14 @@ def test_semantic_modeling_required_skills_are_dosi_native():
 
     node = SemanticModelingAgenticNode.__new__(SemanticModelingAgenticNode)
     node.agent_config = _agent_config()
-    assert node._get_required_skills() == ["dosi-semantic-authoring"]
-    assert required_authoring_skills(None, "semantic_modeling") == "dosi-semantic-authoring"
+    assert node._get_required_skills() == ["dosi-modeling"]
+    assert required_authoring_skills(None, "semantic_modeling") == "dosi-modeling"
 
 
 def test_semantic_authoring_base_configuration_is_neutral():
     from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
 
     assert SemanticAuthoringAgenticNode.NODE_NAME == "semantic_authoring"
-    assert SemanticAuthoringAgenticNode.INCLUDE_OSI_CORE_SPEC is False
 
 
 @pytest.mark.asyncio
@@ -384,45 +368,6 @@ async def test_semantic_authoring_base_rolls_back_terminal_failure(monkeypatch):
 
     assert actions == [marker]
     assert rolled_back == [True]
-
-
-def test_semantic_authoring_base_reports_unavailable_warehouse_connection():
-    from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
-
-    node = SemanticAuthoringAgenticNode.__new__(SemanticAuthoringAgenticNode)
-    node.db_func_tool = None
-
-    assert node._warehouse_dry_run_compiled_sql("SELECT 1") == {
-        "status": "failed",
-        "error": "Database connection is unavailable.",
-    }
-
-
-@pytest.mark.parametrize(
-    ("read_result", "expected"),
-    [
-        (
-            SimpleNamespace(success=False, error="EXPLAIN rejected"),
-            {"status": "failed", "error": "EXPLAIN rejected"},
-        ),
-        (
-            SimpleNamespace(success=True, error=None),
-            {"status": "success", "datasource": "warehouse", "database": "analytics"},
-        ),
-    ],
-)
-def test_semantic_authoring_base_validates_compiled_sql_with_warehouse_explain(read_result, expected):
-    from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
-
-    calls: list[tuple[str, str, str]] = []
-    node = SemanticAuthoringAgenticNode.__new__(SemanticAuthoringAgenticNode)
-    node._semantic_runtime_db_context = lambda: {"datasource": "warehouse", "database": "analytics"}
-    node.db_func_tool = SimpleNamespace(
-        read_query=lambda sql, *, datasource, database: calls.append((sql, datasource, database)) or read_result,
-    )
-
-    assert node._warehouse_dry_run_compiled_sql("SELECT 1;") == expected
-    assert calls == [("EXPLAIN SELECT 1", "warehouse", "analytics")]
 
 
 def _ontology_config(ontology_dir):

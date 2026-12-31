@@ -81,7 +81,9 @@ def environment(tmp_path):
     runtime = Runtime()
     detail = {**REF, "dimensions": [{"name": "orders.region"}], "description": "Net revenue"}
     semantic = SimpleNamespace(
-        runtime=runtime, metric_record=lambda **kwargs: SimpleNamespace(success=1, result=detail)
+        runtime=runtime,
+        metric_record=lambda **kwargs: SimpleNamespace(success=1, result=detail),
+        _check_metric_scope=lambda *args, **kwargs: None,
     )
     return SimpleNamespace(
         root=tmp_path,
@@ -122,13 +124,11 @@ def _save(env, kind="report", query=None, **kwargs):
         (FuncToolResult(result={**REF, "name": "profit"}), "metric identity could not be resolved"),
         (
             FuncToolResult(result={"name": REF["name"]}),
-            "metric has no available knowledge-base subject path; saving a metric query requires an indexed subject "
-            "identity — verify knowledge-base sync and metric access (changing metric.path cannot resolve this)",
+            "metric identity could not be resolved",
         ),
         (
             FuncToolResult(result={**REF, "path": ["Private"]}),
-            "metric subject path does not match the indexed identity; inspect the metric with get_metric to verify "
-            "its subject path",
+            "metric subject path does not match the model",
         ),
     ],
 )
@@ -492,7 +492,7 @@ def test_raw_sql_tool_schema_reflects_fallback_contract(environment, cls, tool_n
     candidates = schema["properties"]["candidate_metrics"]
     array = next(option for option in candidates["anyOf"] if option.get("type") == "array")
     item = schema["$defs"][array["items"]["$ref"].split("/")[-1]]
-    assert set(item["required"]) == {"path", "name"}
+    assert set(item["required"]) == {"name"}
 
 
 def test_sql_fallback_requires_recorded_reason_and_clears_previous_metric_source(environment):
@@ -837,6 +837,7 @@ def test_published_execution_uses_saved_model_after_studio_changes(environment, 
     policy = {"reader": "alice"}
     result, _ = execute_published_metric_query(
         query,
+        semantic_tools=env.semantic,
         runtime_config=DosiConfig(
             ontology_dir=str(env.model.parent), db_config={"type": "duckdb", "database": "warehouse"}
         ),
@@ -1165,7 +1166,7 @@ def test_metric_tool_initializes_without_model_selection(monkeypatch):
     config = SimpleNamespace(active_model=MagicMock(side_effect=DatusException(ErrorCode.MODEL_NOT_SELECTED)))
     monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", lambda *args: None)
     tool = SemanticTools(config)
-    assert tool.compressor.compress([{"revenue": 8}])["compressed_data"]
+    assert "query_metrics" in tool.all_tools_name()
     config.active_model.assert_not_called()
 
 

@@ -540,6 +540,9 @@ class Context(BaseModel):
     """
 
     sql_contexts: List[SQLContext] = Field(default_factory=list, description="The SQL contexts")
+    outdated_sql_contexts: int = Field(
+        default=0, description="How many of the SQL contexts are older than the last answer given in text"
+    )
     table_schemas: List[TableSchema] = Field(default_factory=list, description="The table schemas")
     table_values: List[TableValue] = Field(default_factory=list, description="The table values")
     metrics: List[Metric] = Field(default_factory=list, description="The metrics")

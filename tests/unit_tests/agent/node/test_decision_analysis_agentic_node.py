@@ -1,13 +1,17 @@
 """Project decisions share the same direct and delegated node contract."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
+import dosi_engine.skills
 import pytest
 
-from datus.agent.node.node_factory import create_interactive_node
+from datus.agent.node.node_factory import create_interactive_node, create_node_input
 from datus.configuration.scoped_context_overrides import effective_subagent
+from datus.schemas.action_history import ActionStatus
 from datus.tools.decision_files import DecisionFiles
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
+from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
 
 
 @pytest.mark.asyncio
@@ -221,3 +225,41 @@ async def test_decision_alias_discovery_precedes_target_selection(real_agent_con
     for target in (None, config.current_datasource):
         result = await task.task(type="pricing", prompt="test", decision_datasource=target)
         assert not result.success and "disallowed" in result.error
+
+
+@pytest.mark.asyncio
+async def test_the_rule_language_comes_from_the_engine_and_the_labels_from_datus(real_agent_config, mock_llm_create):
+    """A project copy of either name does not replace what the node was written for."""
+    for name in ("dosi-decision", "decision-authoring"):
+        override = Path(real_agent_config.project_root) / ".datus/skills" / name
+        override.mkdir(parents=True)
+        (override / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Copy.\n---\nPROJECT COPY\n")
+    package = Path(dosi_engine.skills.directory()) / "dosi-decision"
+    reference = package / "references/language.md"
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="Ready to draft.",
+                tool_calls=[
+                    MockToolCall("load_skill", {"skill_name": "decision-authoring"}),
+                    MockToolCall("read_file", {"path": str(reference)}),
+                ],
+            )
+        ]
+    )
+    node = create_interactive_node("decision_analysis", real_agent_config)
+    node.input = create_node_input("Decide which items to promote", node)
+    try:
+        actions = [action async for action in node.execute_stream()]
+        assert actions[-1].status == ActionStatus.SUCCESS, actions[-1].output
+        prompt = node._get_session_system_prompt()
+        body = (package / "SKILL.md").read_text(encoding="utf-8").split("---", 2)[2].strip()
+        assert body in prompt.split('<required_skill name="dosi-decision">', 1)[1]
+        assert "PROJECT COPY" not in prompt
+        labels, language = [call["output"] for call in mock_llm_create.tool_results]
+        assert "Pass an object like this as `labels`" in labels["result"]
+        assert "PROJECT COPY" not in labels["result"]
+        assert language["success"] == 1, language
+        assert reference.read_text(encoding="utf-8").splitlines()[0] in str(language["result"])
+    finally:
+        await node.aclose()

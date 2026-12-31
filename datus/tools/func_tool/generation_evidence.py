@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -58,11 +57,9 @@ class GenerationEvidence:
     validated_semantic_artifacts: Dict[str, Dict[str, str]] = field(default_factory=dict)
     compiled_metric_descriptions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     compiled_metric_digests: Dict[str, str] = field(default_factory=dict)
-    compiled_contract_digest: str = ""
     compiled_artifact_sha256: Dict[str, str] = field(default_factory=dict)
     compiled_metric_names: Set[str] = field(default_factory=set)
     mutated_artifact_paths: Set[str] = field(default_factory=set)
-    business_verifications: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     run_id: int = field(default=0, compare=False, repr=False)
 
     def rebase_artifact(self, source: str, destination: str) -> None:
@@ -79,16 +76,12 @@ class GenerationEvidence:
         if source in self.mutated_artifact_paths:
             self.mutated_artifact_paths.remove(source)
             self.mutated_artifact_paths.add(destination)
-        for record in self.business_verifications.values():
-            if record.get("artifact", {}).get("path") == source:
-                record["artifact"]["path"] = destination
 
     def reset(self) -> None:
         """Clear evidence before reusing a node for another request."""
         self.run_id += 1
         self.invalidate_artifact_evidence()
         self.mutated_artifact_paths.clear()
-        self.business_verifications.clear()
 
     def record_artifact_mutation(self, path: str | Path | None = None) -> None:
         """Invalidate stale gates and remember the exact artifact that changed."""
@@ -127,46 +120,8 @@ class GenerationEvidence:
         self.validated_semantic_artifacts.clear()
         self.compiled_metric_descriptions.clear()
         self.compiled_metric_digests.clear()
-        self.compiled_contract_digest = ""
         self.compiled_artifact_sha256.clear()
         self.compiled_metric_names.clear()
-
-    def record_business_verification(self, path: str | Path, record: Dict[str, Any]) -> None:
-        """Keep the latest result for a business output and query in this run."""
-        if record.get("run_id", self.run_id) != self.run_id:
-            return
-        check = record["check"]
-        identity = {key: check.get(key) for key in ("name", "metric", "query")}
-        key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
-        self.business_verifications[key] = {
-            **record,
-            "artifact": record.get("artifact") or self._semantic_artifact_state(path),
-        }
-
-    def business_verification_summary(self, path: str | Path) -> List[Dict[str, Any]]:
-        """Report query comparisons, marking results stale after the model changes."""
-        if not path:
-            return []
-        requested_path = str(Path(path).expanduser().resolve())
-        current = self._semantic_artifact_state(requested_path)
-        summary = []
-        for record in self.business_verifications.values():
-            if (record.get("artifact") or {}).get("path") != requested_path:
-                continue
-            if current and record.get("artifact") == current:
-                summary.append(
-                    {key: value for key, value in record.items() if key not in {"artifact", "check", "run_id"}}
-                )
-            else:
-                summary.append(
-                    {
-                        "name": record["name"],
-                        "metric": record["metric"],
-                        "status": "unverified",
-                        "reason": "Model changed after this comparison; rerun the check for the current model",
-                    }
-                )
-        return summary
 
     @property
     def kb_sync_passed(self) -> bool:
@@ -264,10 +219,6 @@ class GenerationEvidence:
         """Record compiled metric semantics only when all identities are sound."""
         if not isinstance(metadata, dict):
             return False
-        contract_digest = str(metadata.get("contract_digest") or "").strip()
-        if not contract_digest.startswith("sha256:") or not self._normalize_sha256(contract_digest):
-            return False
-
         artifacts = metadata.get("artifact_sha256")
         if not isinstance(artifacts, dict) or not artifacts:
             return False
@@ -309,7 +260,6 @@ class GenerationEvidence:
 
         self.compiled_metric_descriptions = descriptions
         self.compiled_metric_digests = digests
-        self.compiled_contract_digest = contract_digest
         self.compiled_artifact_sha256 = verified_artifacts
         self.compiled_metric_names = expected_names
         return True
@@ -319,12 +269,12 @@ class GenerationEvidence:
         path: str | Path,
         metric_names: Iterable[str],
     ) -> bool:
-        """Check artifact, contract, touched-set, and per-metric evidence identity."""
+        """Check artifact, touched-set, and per-metric evidence identity."""
         state = self._semantic_artifact_state(path)
         expected_names = {str(name).strip() for name in metric_names if str(name).strip()}
         if state is None or self.compiled_artifact_sha256.get(state["path"]) != state["sha256"]:
             return False
-        if not self.compiled_contract_digest or expected_names != self.compiled_metric_names:
+        if expected_names != self.compiled_metric_names:
             return False
         return expected_names == set(self.compiled_metric_descriptions) == set(self.compiled_metric_digests)
 

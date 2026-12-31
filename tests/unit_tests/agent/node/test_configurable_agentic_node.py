@@ -30,6 +30,18 @@ class ReviewChannel(ToolResultChannel):
         return await super().wait_for(call_id, timeout)
 
 
+@pytest.fixture(autouse=True)
+def _installed_skills(real_agent_config):
+    """The plugin fixture replaces distribution discovery, including Dosi's entry point."""
+    from dosi_engine import skills
+
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    real_agent_config.skills_config = SkillConfig.from_dict(
+        {"directories": ["./.datus/skills", str(skills.directory())]}
+    )
+
+
 def _configure(config, **overrides):
     config.agentic_nodes["research"] = {
         "node_class": "configurable",

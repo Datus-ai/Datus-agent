@@ -700,59 +700,46 @@ class TestExplorerServicePreviewMetric:
         assert seen["context"]["policy_context"] == ctx
         assert seen["context"]["metric_datasets"] == {"revenue": ["orders"]}
 
-    async def test_metric_policy_may_scope_the_population_through_context_filter(self, monkeypatch, real_agent_config):
-        """A policy that narrows the calculation population lands in ``context_filter``.
+    @pytest.mark.parametrize(
+        "where, policy, expected",
+        [
+            (None, {"where_sql": "tenant = 3"}, "tenant = 3"),
+            ("region = 2", {"where_sql": "tenant = 3"}, "(region = 2) AND (tenant = 3)"),
+            (
+                "region = 2",
+                {"where": "region = 2 AND active", "where_sql": "tenant = 3"},
+                "(region = 2 AND active) AND (tenant = 3)",
+            ),
+            ("region = 2", {"where_sql": "region = 2"}, "region = 2"),
+        ],
+    )
+    async def test_native_preview_predicates(self, monkeypatch, real_agent_config, where, policy, expected):
+        monkeypatch.setattr("datus.tools.middleware.transform_tool_args", lambda *a, **kw: policy)
+        service = ExplorerService(agent_config=real_agent_config)
+        assert service._narrow_by_metric_policy(None, "sales", where, {}) == expected
 
-        In a window query ``where`` on group-by fields is evaluated after ranking,
-        so a tenant scope written there would leave the ranks and partition counts
-        of every tenant's rows in the result. The transformer is handed the
-        caller's ``context_filter`` and whatever it returns there is what the
-        runtime compiles, alongside the caller's other window parameters.
-        """
+    async def test_legacy_preview_and_policy_filters_are_rejected(self, monkeypatch, real_agent_config):
+        from datus.api.models.config_models import ErrorCode
         from datus.api.models.explorer_models import MetricPreviewInput
         from datus.api.services.explorer_service import ExplorerService
 
-        seen = {}
+        with pytest.raises(ValueError, match="context_filter.*where"):
+            MetricPreviewInput(subject_path=["a", "item_rank"], context_filter="scores.product = 'p1'")
 
-        def fake_query_metrics(**kwargs):
-            seen.update(kwargs)
-            return self._func_result(result={"metadata": {"sql": "SELECT 1"}})
+        def reject_compile(**kwargs):
+            pytest.fail("A rejected policy must stop compilation")
 
-        tools = self._patch_tools(monkeypatch, runtime=object(), query_metrics=fake_query_metrics)
-        tools.metric_datasets = lambda: {"item_rank": ["scores"]}
-
-        def fake_transform(tool_name, args, *, context, **kwargs):
-            seen["transform_args"] = dict(args)
-            return {**args, "context_filter": f"({args['context_filter']}) AND scores.tenant = 't1'"}
-
-        import datus.tools.middleware as middleware_mod
-
-        monkeypatch.setattr(middleware_mod, "transform_tool_args", fake_transform)
-
+        self._patch_tools(monkeypatch, runtime=object(), query_metrics=reject_compile)
+        monkeypatch.setattr(
+            "datus.tools.middleware.transform_tool_args",
+            lambda tool, args, **kwargs: {**args, "context_filter": "scores.tenant = 't1'"},
+        )
         service = ExplorerService(agent_config=real_agent_config)
         monkeypatch.setattr(service, "_metric_is_in_scope", lambda path: True)
         monkeypatch.setattr(service, "_require_datasource", lambda: None)
-
-        await service.preview_metric(
-            MetricPreviewInput(
-                subject_path=["a", "item_rank"],
-                where="scores.item = 'b'",
-                context_filter="scores.product = 'p1'",
-                time_start="2026-01-01",
-                time_end="2026-02-01",
-            ),
-            policy_context={"row_filter": {"access_mode": "scoped"}},
-        )
-
-        assert seen["transform_args"] == {
-            "metrics": ["item_rank"],
-            "where": "scores.item = 'b'",
-            "context_filter": "scores.product = 'p1'",
-        }
-        assert seen["where"] == "scores.item = 'b'"
-        assert seen["context_filter"] == "(scores.product = 'p1') AND scores.tenant = 't1'"
-        assert (seen["time_start"], seen["time_end"]) == ("2026-01-01", "2026-02-01")
-        assert seen["dry_run"] is True
+        result = await service.preview_metric(MetricPreviewInput(subject_path=["a", "item_rank"]))
+        assert not result.success and result.errorCode == ErrorCode.POLICY_DENIED
+        assert "context_filter" in result.errorMessage
 
     async def test_metric_policy_refusal_becomes_policy_denied(self, monkeypatch, real_agent_config):
         """A transformer that cannot resolve datasets refuses; the caller has

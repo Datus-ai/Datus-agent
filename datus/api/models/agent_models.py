@@ -2,9 +2,7 @@
 
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
-
-from datus.configuration.legacy_tool_names import expand_replaced_tools
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ========== Agent List ==========
 
@@ -57,12 +55,6 @@ class CreateAgentInput(BaseModel):
     )
     description: Optional[str] = Field(default=None, description="Agent description")
     tools: Optional[List[str]] = Field(default=None, description="Tool names")
-
-    @field_validator("tools")
-    @classmethod
-    def _expand_replaced_tools(cls, value: Optional[List[str]], info: ValidationInfo) -> Optional[List[str]]:
-        # A replaced tool name becomes its successors before it is validated and saved.
-        return expand_replaced_tools(str(info.data.get("name") or ""), value) if value else value
 
     mcp: Optional[List[str]] = Field(default_factory=list, description="MCP tool names")
     skills: Optional[List[str]] = Field(default_factory=list, description="Skills pattern filter")
@@ -177,12 +169,6 @@ class EditAgentInput(BaseModel):
     name: Optional[str] = Field(default=None, description="Agent name to edit")
     description: Optional[str] = None
     tools: Optional[List[str]] = None
-
-    @field_validator("tools")
-    @classmethod
-    def _expand_replaced_tools(cls, value: Optional[List[str]], info: ValidationInfo) -> Optional[List[str]]:
-        # A replaced tool name becomes its successors before it is validated and saved.
-        return expand_replaced_tools(str(info.data.get("name") or info.data.get("id") or ""), value) if value else value
 
     mcp: Optional[List[str]] = None
     skills: Optional[List[str]] = None

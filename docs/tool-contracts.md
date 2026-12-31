@@ -156,8 +156,7 @@ method a reader. Credential/adapter getters and authoring target binding are not
 read tools merely because their names resemble queries.
 
 `session` identifies channels that only interact with the user or hold this
-run's plan/result: ask_user, confirm_plan, todo helpers, submit_task_result and
-select_final_metric_result. They do not require resource grants and must never
+run's plan/result: ask_user, confirm_plan, todo helpers and submit_task_result. They do not require resource grants and must never
 be exported as direct REST/MCP calls or companions. Visibility and invocation
 consult the same declaration, so a node DENY cannot remove the channel it needs
 to ask a question or return its result. Nodes still decide whether to mount these

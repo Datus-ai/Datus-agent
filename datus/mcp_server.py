@@ -94,6 +94,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
+from datus.configuration.agent_names import validate_selected_agent
 from datus.configuration.logging_config import add_logging_arguments
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.context_search import ContextSearchTools
@@ -674,6 +675,7 @@ class ToolContextManager:
             config_kwargs["config"] = self.config_path
 
         agent_config = load_agent_config(**config_kwargs)
+        validate_selected_agent(agent_config, subagent)
         agent_config.harden_sql_read_only()
 
         # Initialize all tools from global registry
@@ -843,7 +845,7 @@ class LightweightDynamicMCPServer:
         return {"success": 1, "error": None, "result": result}
 
     def _register_tools(self):
-        """Register all MCP tools from global registry."""
+        """Register both decorated methods and declared tools with their native input schemas."""
         from datus.utils.mcp_decorators import register_dynamic_tools
 
         # Automatically register all tools from global registry
@@ -1320,6 +1322,7 @@ class DatusMCPServer:
             config_kwargs["database"] = database_name
 
         self.agent_config = load_agent_config(**config_kwargs)
+        validate_selected_agent(self.agent_config, self.sub_agent)
         execution_config = self.agent_config.mcp_tool_execution
         self._tool_executor = MCPToolExecutor.from_config(execution_config)
 
@@ -1390,7 +1393,7 @@ class DatusMCPServer:
         return False
 
     def _register_tools(self):
-        """Register all available tools from global registry."""
+        """Register instance methods and declared tools, including explicitly scoped Dosi tools."""
         from datus.utils.mcp_decorators import register_static_tools
 
         # Automatically register all tools from global registry

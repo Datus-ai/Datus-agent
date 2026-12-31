@@ -15,8 +15,10 @@ execution:
     - id: leaf-tools-func-tool-semantic-tools
       paths:
         - datus/tools/func_tool/semantic_tools.py
+        - datus/tools/func_tool/dosi_tools.py
         - datus/tools/func_tool/generation_tools.py
       targets:
+        - tests/unit_tests/tools/func_tool/test_dosi_tools.py
         - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/api/hooks/test_metric_hooks.py
@@ -52,7 +54,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
         - tests/unit_tests/tools/proxy/
@@ -99,7 +100,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/func_tool/test_sub_agent_task_tool.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
@@ -160,7 +160,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
         - tests/unit_tests/tools/proxy/

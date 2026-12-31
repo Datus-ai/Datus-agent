@@ -17,18 +17,34 @@ from datus.utils.tool_archive import ToolArchive
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [True, False])
-async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, compact):
+@pytest.mark.parametrize("native", [False, True])
+async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, compact, native):
     service = ChatService(SimpleNamespace(session_dir=str(tmp_path)))
     manager = SessionManager(session_dir=str(tmp_path), scope="alice")
     session = manager.get_session("source")
     context = {"datasource": "shop", "catalog": "retail", "database": "shop_a", "schema": "public"}
     query = QueryToolResult(row_count=3, result="private rows", execution_context={**context, "other": "private"})
     metric = QueryToolResult(row_count=1, result="irrelevant", metric_definitions={"orders": {"expr": "count(id)"}})
+    arguments = {"metrics": ["orders"], "dimensions": ["day"], "where": "active = true"}
+    if native:
+        metric = QueryToolResult(result="rows: 1", execution_context=context)
+        arguments = {
+            "metrics": ["orders.revenue"],
+            "group_by": ["orders.region"],
+            "where_sql": "active = true",
+            "time_range": {"start": "2025-01-01"},
+            "calendar": "retail",
+            "having": "orders.revenue > 10",
+            "order_by": ["-orders.revenue"],
+            "limit": 5,
+        }
+    metric_output = metric.model_dump_json()
     failed = QueryToolResult(success=0)
     sql = "WITH t AS (SELECT * FROM orders) SELECT * FROM t"
     output = str(query.model_dump())
     if compact:
         directory = Path(manager.session_dir) / "source" / "data"
+        metric_output = ToolArchive("test", "source", base_dir=directory).archive(metric_output, 2, "output")
         output = ToolArchive("test", "source", base_dir=directory).archive(output, 1, "output")
     try:
         await session.add_items(
@@ -45,7 +61,7 @@ async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, co
                             "type": "tool_use",
                             "id": "b",
                             "name": "query_metrics",
-                            "input": {"metrics": ["orders"], "dimensions": ["day"]},
+                            "input": arguments,
                         }
                     ],
                 },
@@ -55,7 +71,7 @@ async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, co
                         {
                             "type": "tool_result",
                             "tool_use_id": "b",
-                            "content": [{"type": "text", "text": metric.model_dump_json()}],
+                            "content": [{"type": "text", "text": metric_output}],
                         }
                     ],
                 },
@@ -74,7 +90,9 @@ async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, co
         ids = [metric.query_id, query.query_id, failed.query_id]
         rows = get_chat_queries(service, "source", "alice", ids)
         assert [row["query_id"] for row in rows] == ids[:2]
-        assert rows[0]["metric_query"] == {"metrics": ["orders"], "dimensions": ["day"]}
+        assert rows[0]["metric_query"] == arguments
+        assert rows[0]["row_count"] == metric.row_count
+        assert rows[0].get("execution_context") == metric.execution_context
         assert rows[0]["metric_definitions"] == metric.metric_definitions
         assert rows[1]["tables"] == ["orders"]
         assert rows[1]["sql"] == sql

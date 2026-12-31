@@ -240,7 +240,6 @@ def test_mcp_alias_requires_a_declared_compatibility_name():
     [
         ("filesystem_tools", "write_file", "create_file"),
         ("database", "execute_ddl", "write_query"),
-        ("semantic_tools", "get_dataset", "get_dimensions"),
     ],
 )
 def test_native_registration_rejects_retired_tool_aliases(provider, method, retired):
@@ -249,11 +248,10 @@ def test_native_registration_rejects_retired_tool_aliases(provider, method, reti
 
     from datus.tools.func_tool.database import DBFuncTool
     from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
-    from datus.tools.func_tool.semantic_tools import SemanticTools
     from datus.tools.registry.capabilities import tool_capability
     from datus.tools.registry.contracts import register_tool_definition
 
-    owner = {"filesystem_tools": FilesystemFuncTool, "database": DBFuncTool, "semantic_tools": SemanticTools}[provider]
+    owner = {"filesystem_tools": FilesystemFuncTool, "database": DBFuncTool}[provider]
     definition = definition_from_callable(getattr(owner, method), owner=owner)
     assert tool_capability(f"{definition.category}.{retired}") is None
     with pytest.raises(ToolDefinitionError):

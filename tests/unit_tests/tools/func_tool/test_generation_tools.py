@@ -67,7 +67,6 @@ def _record_compiled_evidence(generation_tools, target, metric_names):
     ]
     assert generation_tools.generation_evidence.record_compiled_validation(
         {
-            "contract_digest": "sha256:" + hashlib.sha256(b"contract").hexdigest(),
             "artifact_sha256": {str(target.resolve()): "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()},
             "compiled_metrics": descriptions,
             "compiled_metric_digests": {

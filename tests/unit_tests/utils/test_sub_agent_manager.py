@@ -90,6 +90,31 @@ def test_save_rejects_unknown_type_before_modifying_existing_agent(tmp_path):
     assert prompt.read_text(encoding="utf-8") == "Project-specific SQL instructions"
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"tools": ["semantic_tools.validate_semantic"]},
+        {"skills": ["dosi-semantic-authoring"]},
+        {
+            "permissions": {
+                "rules": [{"tool": "semantic_tools", "pattern": "attribution_analyze", "permission": "deny"}]
+            }
+        },
+    ],
+)
+def test_save_checks_references_before_rename(tmp_path, settings):
+    from datus.utils.exceptions import DatusException
+
+    manager, config_mgr, _ = _build_manager(tmp_path)
+    original = SubAgentConfig(system_prompt="original", node_class="gen_sql").as_payload("demo")
+    config_mgr.update_item("agentic_nodes", {"original": original})
+    with pytest.raises(DatusException, match="renamed.*unknown"):
+        manager.save_agent(
+            SubAgentConfig(system_prompt="renamed", node_class="gen_sql", **settings), previous_name="original"
+        )
+    assert manager.list_agents() == {"original": original}
+
+
 def test_remove_agent_removes_config(tmp_path):
     """Removing an agent removes its config entry."""
     manager, config_mgr, agent_config = _build_manager(tmp_path)

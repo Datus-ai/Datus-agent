@@ -23,10 +23,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-import sqlglot
 import yaml
-from sqlglot import exp
-from sqlglot.errors import SqlglotError
 
 from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 from datus.tools.semantic_tools.authoring import MetricMutationResult, MetricSource
@@ -105,65 +102,6 @@ def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, 
         except Exception:
             logger.debug("Metric definition unavailable for query history", exc_info=True)
     return definitions
-
-
-def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
-    """A derived metric can read a window without declaring a window of its own."""
-    pending = list(metrics)
-    seen = set()
-    while pending:
-        name = pending.pop()
-        if name in seen or name not in catalog:
-            continue
-        seen.add(name)
-        row = catalog[name]
-        if row.get("window_family"):
-            return True
-        if row.get("derive_base"):
-            pending.append(row["derive_base"])
-        pending.extend(member["metric"] for member in row.get("derive_members") or [])
-    return False
-
-
-def native_filters(
-    where: str | None,
-    context_filter: str | None,
-    *,
-    metric_names: set[str],
-    result_dimensions: list[str],
-) -> dict[str, str]:
-    """Translate Agent predicates to Dosi's input (where_sql) and result (having) stages."""
-    inputs = [context_filter] if context_filter else []
-    outputs = []
-    if where:
-        # Split only AND at the top level. An OR involving a metric must be
-        # evaluated as a whole, and names inside SQL literals are not columns.
-        try:
-            predicate = sqlglot.parse_one(where).unnest()
-        except SqlglotError:
-            # Leave malformed input intact for Dosi's structured diagnostics.
-            inputs.append(where)
-        else:
-            groups = {name.casefold() for name in result_dimensions}
-            groups.update(name.rsplit(".", 1)[-1].casefold() for name in result_dimensions)
-            terms = list(predicate.flatten(unnest=False)) if isinstance(predicate, exp.And) else [predicate]
-            result_terms = []
-            for term in terms:
-                columns = {".".join(part.name for part in col.parts).casefold() for col in term.find_all(exp.Column)}
-                result = columns & metric_names or (columns and columns <= groups)
-                result_terms.append(bool(result))
-            if all(result_terms):
-                outputs.append(where)
-            elif not any(result_terms):
-                inputs.append(where)
-            else:
-                for term, result in zip(terms, result_terms):
-                    (outputs if result else inputs).append(term.sql())
-    return {
-        key: parts[0] if len(parts) == 1 else " AND ".join(f"({part})" for part in parts)
-        for key, parts in (("where_sql", inputs), ("having", outputs))
-        if parts
-    }
 
 
 def _echo(compiled: Dict[str, Any]) -> Dict[str, Any]:
@@ -265,15 +203,6 @@ class DosiRuntime:
             config = config.model_copy(update={"ontology_dir": str(agent_config.path_manager.ontology_dir)})
         return cls(config)
 
-    def list_semantic_models(
-        self,
-        catalog_name: str = "",
-        database_name: str = "",
-        schema_name: str = "",
-    ) -> List[SemanticModelInfo]:
-        handles, _, _ = self._catalog()
-        return [self._model_info(row) for _, handle in handles for row in handle.get().datasets()]
-
     def get_semantic_model(
         self,
         table_name: str,
@@ -333,7 +262,7 @@ class DosiRuntime:
         for model_path, handle in handles:
             rows, dataset_rows, dimension_rows, payloads = self._metric_snapshot(model_path, handle, include_hidden)
             for row in rows:
-                hints = payloads.get(str(row.get("name") or ""), {})
+                hints = {**payloads.get(str(row.get("name") or ""), {}), **row}
                 metric_path = (
                     [str(item) for item in hints.get("subject_path")]
                     if isinstance(hints.get("subject_path"), list)
@@ -349,6 +278,9 @@ class DosiRuntime:
                     "required_dimensions": list(row.get("required_dimensions") or []),
                     "datus_ext_version": extension_version,
                 }
+                for key in ("uid", "owner"):
+                    if hints.get(key) is not None:
+                        metadata[key] = hints[key]
                 for key in ("params", "param_schema"):
                     value = row.get(key)
                     if value:
@@ -417,31 +349,6 @@ class DosiRuntime:
         except Exception as exc:  # noqa: BLE001 - mapped to typed errors below
             raise_mapped(exc, binding, requested_metrics=[metric_name], requested_dimensions=[])
             raise  # unreachable; raise_mapped always raises
-
-    async def describe_dataset(self, dataset_name: str) -> Dict[str, Any]:
-        """One dataset in full, as Dosi describes it (``Engine.dataset``): its
-        fields with their expressions and fixed-field declarations, keys, time
-        axis and relationships. The dataset is looked up across every model file
-        of the datasource."""
-        handles, _, _ = await asyncio.to_thread(self._catalog)
-        known: List[str] = []
-        for _, handle in handles:
-            engine = await asyncio.to_thread(handle.get)
-            names = [str(row.get("name") or "") for row in await asyncio.to_thread(engine.datasets)]
-            if dataset_name in names:
-                binding = await asyncio.to_thread(load_binding)
-                try:
-                    return await asyncio.to_thread(engine.dataset, dataset_name)
-                except Exception as exc:  # noqa: BLE001 - mapped to typed errors below
-                    raise_mapped(exc, binding, requested_metrics=[], requested_dimensions=[])
-                    raise  # unreachable; raise_mapped always raises
-            known.extend(name for name in names if name)
-        raise SemanticValidationException(
-            SemanticValidationError(
-                code="unknown_dataset",
-                message=(f"unknown dataset {dataset_name!r} | candidates: {', '.join(sorted(known)) or '(none)'}"),
-            )
-        )
 
     async def get_dimensions(
         self,
@@ -653,7 +560,6 @@ class DosiRuntime:
         dry_run: bool = False,
         *,
         params: Optional[Dict[str, Any]] = None,
-        context_filter: Optional[str] = None,
     ) -> QueryResult:
         identity = resolve_dosi_impersonation(self.config)
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
@@ -663,7 +569,6 @@ class DosiRuntime:
         dimensions = list(dimensions or [])
         # Fetch native metadata off the event loop.
         dimension_rows = await asyncio.to_thread(engine.dimensions)
-        metric_rows = await asyncio.to_thread(_all_metrics, engine)
         dataset_names: List[str] = []
         if handle.has_ontology:
             dataset_names = await asyncio.to_thread(lambda: [str(row.get("name")) for row in engine.datasets()])
@@ -673,7 +578,6 @@ class DosiRuntime:
         query = await asyncio.to_thread(
             self._build_query,
             dimension_rows,
-            metric_rows,
             metrics=metrics,
             dimensions=dimensions,
             time_start=time_start,
@@ -683,7 +587,6 @@ class DosiRuntime:
             limit=limit,
             order_by=order_by,
             params=params,
-            context_filter=context_filter,
             metric_dimensions=engine.dimensions,
         )
         time_fields = self._query_time_dimensions(dimension_rows, dimensions)
@@ -782,21 +685,6 @@ class DosiRuntime:
         self._catalog()
         return self._registry.unpaired_ontologies()
 
-    def ontology_info(self) -> List[Dict[str, Any]]:
-        """``Engine.ontology_info()`` per ontology-backed model file."""
-        infos: List[Dict[str, Any]] = []
-        for model_path, handle in self.ontology_handles():
-            engine = handle.get()
-            info_fn = getattr(engine, "ontology_info", None)
-            info = info_fn() if callable(info_fn) else None
-            infos.append(
-                {
-                    **(dict(info) if isinstance(info, dict) else {"source_path": handle.ontology_source}),
-                    "model_file": model_path,
-                }
-            )
-        return infos
-
     def _require_ontology_handles(self) -> List[tuple[str, EngineHandle]]:
         binding = load_binding()
         if not binding_supports_ontology(binding):
@@ -847,11 +735,6 @@ class DosiRuntime:
             return catalogs[0] if len(catalogs) == 1 else {"ontologies": catalogs}
         detail, _ = await asyncio.to_thread(self._first_answer, lambda engine: engine.describe(name))
         return detail
-
-    async def concept_paths(self, source: str, target: str) -> Dict[str, Any]:
-        """Every named path between two concepts, with roles and equivalences."""
-        result, _ = await asyncio.to_thread(self._first_answer, lambda engine: engine.paths(source, target))
-        return result
 
     @staticmethod
     def _order_by_requested_columns(
@@ -941,112 +824,6 @@ class DosiRuntime:
                     if path:
                         found.add(str(path))
         return found & set(dimensions)
-
-    async def select(
-        self,
-        *,
-        from_concept: str,
-        fields: List[str],
-        where: Optional[str] = None,
-        order_by: Optional[List[str]] = None,
-        limit: Optional[int] = None,
-    ) -> QueryResult:
-        """Record-level (detail) query rooted on one concept; fields may be concept paths."""
-        identity = resolve_dosi_impersonation(self.config)
-        policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
-        binding = await asyncio.to_thread(load_binding)
-        _, handle = await asyncio.to_thread(self._first_answer, lambda engine: engine.describe(from_concept))
-        engine = await asyncio.to_thread(handle.get)
-        query: Dict[str, Any] = {"from": from_concept, "fields": list(fields)}
-        if where:
-            query["where_sql"] = where
-        if order_by:
-            query["order_by"] = [
-                {"key": key[1:], "desc": True} if key.startswith("-") else {"key": key, "desc": False}
-                for key in order_by
-            ]
-        if limit is not None:
-            query["limit"] = int(limit)
-        connection = handle.profile_name
-        query = await asyncio.to_thread(
-            self._order_by_requested_columns,
-            query,
-            list(fields),
-            partial(call_dosi, engine.compile_select, identity=identity),
-            self._dry_run_dialect(binding, connection),
-            connection,
-            policy_kwargs,
-        )
-        try:
-            result = await asyncio.to_thread(
-                call_dosi,
-                engine.select,
-                query,
-                identity=identity,
-                connection=connection,
-                timeout_secs=float(self.config.timeout_seconds),
-                **policy_kwargs,
-            )
-            self._log_query_sql(result, event="sql.dosi.execute", operation="select", connection=connection)
-        except Exception as exc:  # noqa: BLE001 - mapped to typed errors below
-            raise_mapped(exc, binding, requested_dimensions=list(fields))
-            raise  # unreachable; raise_mapped always raises
-        metadata: Dict[str, Any] = {
-            "_policy_scope": self._policy_scope(policy_kwargs),
-            "sql": result["sql"],
-            "dialect": result["dialect"],
-            "row_count": result["row_count"],
-        }
-        if result.get("execution_info"):
-            metadata["execution_info"] = result["execution_info"]
-        if result.get("requested_columns") is not None:
-            metadata["requested_columns"] = result["requested_columns"]
-        dataset_names = await asyncio.to_thread(lambda: [str(row.get("name")) for row in engine.datasets()])
-        columns, rows = self._label_requested_columns(result, dataset_names)
-        return QueryResult(columns=columns, data=rows, metadata=metadata)
-
-    async def attribute_metrics(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """Explain a metric's change over its formula (Dosi ``Engine.attribute_metrics``).
-
-        ``request`` is Dosi's: the metric query's fields with two periods,
-        ``baseline`` and ``current``, in place of one. The result is Dosi's
-        ``schema_version: 3`` result, returned as is: a metric that cannot be
-        attributed still has one, with a status and the issues that say why.
-        """
-        return await self._attribute("attribute_metrics", request)
-
-    async def attribute_dimensions(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """Explain a metric's change by the groups of its ``dimensions``
-        (Dosi ``Engine.attribute_dimensions``); otherwise as ``attribute_metrics``."""
-        return await self._attribute("attribute_dimensions", request)
-
-    async def _attribute(self, method: str, request: Dict[str, Any]) -> Dict[str, Any]:
-        """Run one of Dosi's two attribution tools on the engine owning the metric,
-        under the same read policy and timeout as a query."""
-        identity = resolve_dosi_impersonation(self.config)
-        metric = str(request.get("metric") or "")
-        policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
-        binding = await asyncio.to_thread(load_binding)
-        handle = await asyncio.to_thread(self._handle_for_metric, metric)
-        engine = await asyncio.to_thread(handle.get)
-        try:
-            return await asyncio.to_thread(
-                call_dosi,
-                getattr(engine, method),
-                dict(request),
-                identity=identity,
-                connection=handle.profile_name,
-                timeout_secs=float(self.config.timeout_seconds),
-                **policy_kwargs,
-            )
-        except Exception as exc:  # noqa: BLE001 - mapped to typed errors below
-            raise_mapped(
-                exc,
-                binding,
-                requested_metrics=[metric],
-                requested_dimensions=[str(d) for d in request.get("dimensions") or []],
-            )
-            raise  # unreachable; raise_mapped always raises
 
     async def validate_semantic(
         self,
@@ -1183,7 +960,6 @@ class DosiRuntime:
         valid = True
         qualify = len(model_paths) > 1
         seen_hints: set[tuple[str, str]] = set()
-        contract_digests: set[str] = set()
         compiled_metrics: List[Dict[str, Any]] = []
         compiled_metric_digests: Dict[str, str] = {}
         loaded_metric_names: set[str] = set()
@@ -1203,9 +979,6 @@ class DosiRuntime:
 
             artifact_digests[str(Path(model_path).resolve())] = artifact_digest
             valid = valid and bool(payload.get("valid"))
-            contract_digest = str(payload.get("contract_digest") or "").strip()
-            if contract_digest:
-                contract_digests.add(contract_digest)
             if payload.get("valid"):
                 compiled_metrics.extend(payload.get("compiled_metrics") or [])
                 compiled_metric_digests.update(payload.get("compiled_metric_digests") or {})
@@ -1237,15 +1010,6 @@ class DosiRuntime:
             )
         issues.extend(identity_issues)
         valid = valid and not identity_issues
-        if len(contract_digests) > 1:
-            valid = False
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    message=("engine_contract_mismatch: validation returned multiple authoring contract digests"),
-                )
-            )
-
         requested_metrics = list(dict.fromkeys(metric_names or []))
         compiled_names = {str(metric.get("name") or "") for metric in compiled_metrics if isinstance(metric, dict)}
         compiled_names |= loaded_metric_names
@@ -1266,7 +1030,6 @@ class DosiRuntime:
         metadata: Dict[str, Any] = {}
         if valid:
             metadata = {
-                "contract_digest": next(iter(contract_digests), ""),
                 "compiled_metrics": compiled_metrics,
                 "compiled_metric_digests": compiled_metric_digests,
                 "artifact_sha256": artifact_digests,
@@ -1397,33 +1160,46 @@ class DosiRuntime:
                     document = load_document(model_path)
                 except (OSError, TypeError, ValueError, yaml.YAMLError):
                     continue
-            for model in iter_semantic_models(document):
-                names = [
-                    ("semantic_model", str(model.get("name") or "").strip()),
-                    *(("metrics", name) for name, _, _ in iter_metrics(model)),
-                ]
-                for location, name in names:
-                    if not name:
-                        continue
-                    owner = owners.setdefault((location, name.lower() if location == "metrics" else name), model_path)
-                    if owner == model_path or (
-                        relevant_paths is not None and relevant_paths.isdisjoint({owner, model_path})
-                    ):
-                        continue
-                    if location == "metrics":
-                        message = (
-                            f"duplicate_metric: {name!r} is declared in {owner!r} and {model_path!r}; "
-                            "metric names must be unique within a datasource"
-                            if disclose_paths
-                            else f"duplicate_metric: {name!r} conflicts with another artifact in this datasource"
-                        )
-                    else:
-                        message = (
-                            f"duplicate_semantic_model: {name!r} is declared in {owner!r} and {model_path!r}"
-                            if disclose_paths
-                            else f"duplicate_semantic_model: {name!r} conflicts with another artifact in this datasource"
-                        )
-                    issues.append(ValidationIssue(severity="error", message=message, location=location))
+            models = list(iter_semantic_models(document))
+            names = [("semantic_model", str(model.get("name") or "").strip()) for model in models]
+            metrics = dict.fromkeys(name for model in models for name, _, _ in iter_metrics(model))
+            # A derived dataset can export metrics without declaring them in YAML.
+            # Compile the proposed document too, before a write reaches disk.
+            if len(paths) > 1:
+                binding = load_binding()
+                try:
+                    engine = (
+                        binding.Engine(model_text=yaml.safe_dump(document, sort_keys=False))
+                        if model_path in (candidate_documents or {})
+                        else binding.Engine(model_path=model_path)
+                    )
+                    metrics.update(dict.fromkeys(row["name"] for row in _all_metrics(engine)))
+                except binding.ModelError:
+                    # Invalid siblings still reserve their declared identities.
+                    pass
+            names.extend(("metrics", name) for name in metrics)
+            for location, name in names:
+                if not name:
+                    continue
+                owner = owners.setdefault((location, name.lower() if location == "metrics" else name), model_path)
+                if owner == model_path or (
+                    relevant_paths is not None and relevant_paths.isdisjoint({owner, model_path})
+                ):
+                    continue
+                if location == "metrics":
+                    message = (
+                        f"duplicate_metric: {name!r} is declared in {owner!r} and {model_path!r}; "
+                        "metric names must be unique within a datasource"
+                        if disclose_paths
+                        else f"duplicate_metric: {name!r} conflicts with another artifact in this datasource"
+                    )
+                else:
+                    message = (
+                        f"duplicate_semantic_model: {name!r} is declared in {owner!r} and {model_path!r}"
+                        if disclose_paths
+                        else f"duplicate_semantic_model: {name!r} conflicts with another artifact in this datasource"
+                    )
+                issues.append(ValidationIssue(severity="error", message=message, location=location))
         return issues
 
     def _catalog(
@@ -1790,7 +1566,6 @@ class DosiRuntime:
     def _build_query(
         self,
         dimension_rows: List[Dict[str, Any]],
-        metric_rows: List[Dict[str, Any]],
         *,
         metrics: List[str],
         dimensions: List[str],
@@ -1801,7 +1576,6 @@ class DosiRuntime:
         limit: Optional[int],
         order_by: Optional[List[str]],
         params: Optional[Dict[str, Any]] = None,
-        context_filter: Optional[str] = None,
         metric_dimensions: Callable[[str], List[Dict[str, Any]]] | None = None,
     ) -> Dict[str, Any]:
         """Assemble the engine query, requesting metric metadata only for grain guidance."""
@@ -1846,16 +1620,8 @@ class DosiRuntime:
         query: Dict[str, Any] = {"metrics": list(metrics), "group_by": group_by}
         if params:
             query["params"] = dict(params)
-        if where or context_filter:
-            catalog = {row["name"]: row for row in metric_rows}
-            query.update(
-                native_filters(
-                    where,
-                    context_filter,
-                    metric_names={name.casefold() for name in catalog},
-                    result_dimensions=dimensions if _uses_window(metrics, catalog) else [],
-                )
-            )
+        if where is not None:
+            query["where_sql"] = where
         if time_start or time_end:
             time_range: Dict[str, Any] = {"start": time_start, "end": time_end}
             if not time_dimensions:
