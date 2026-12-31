@@ -242,6 +242,8 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert [item["name"] for item in metric_rag.search_all_metrics()] == ["revenue"]
 
     runtime = node.semantic_tools.runtime
+    before = runtime.artifact_metric_binding("revenue")
+    assert before["datasets"] == ["orders"]
     source = runtime.read_metric_source("revenue")
     assert source.semantic_model == "orders_model"
     edited = yaml.safe_load(source.text)
@@ -249,11 +251,15 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     mutation = runtime.write_metric_source("revenue", yaml.safe_dump(edited, sort_keys=False))
     assert mutation.affected_paths == [source.file_path]
     assert runtime.read_metric_source("revenue").text.find("Edited order revenue") >= 0
+    after = runtime.artifact_metric_binding("revenue")
+    assert after["model_path"] == before["model_path"]
+    assert after["model_revision"] != before["model_revision"]
 
     deletion = runtime.delete_metric_source("revenue")
     assert deletion.deleted is True
     assert deletion.affected_paths == [source.file_path]
     assert "revenue" not in config.path_manager.project_root.joinpath(public_path).read_text()
+    assert "revenue" not in runtime.metric_artifact_paths()
 
 
 @pytest.mark.asyncio

@@ -291,8 +291,14 @@ def test_where_on_an_unselected_metric_is_refused_with_a_retry(query_tool):
 
 def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, monkeypatch):
     """A saved grouped metric agrees with native execution, including filters."""
+    import hashlib
     import json
 
+    # Reopen the warmed catalog with different source bytes but identical SQL semantics.
+    initial = query_tool.runtime.artifact_metric_binding("score_total")
+    model = Path(initial["model_path"])
+    source = model.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+    model.write_bytes(source)
     ref = {"path": ["Scores"], "name": "score_total"}
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
@@ -347,6 +353,8 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
     recipe = json.loads((tools.queries_dir / "scores.metric.json").read_text(encoding="utf-8"))
     assert recipe["generated_sql"] == actual["sql"]
     assert recipe["metric_tables"] == ["main.activity_scores"]
+    assert recipe["model_revision"] == hashlib.sha256(source).hexdigest() != initial["model_revision"]
+    assert (tools.queries_dir.parent / recipe["model_snapshot_path"]).read_bytes() == source
 
 
 @pytest.mark.parametrize("product", ["p2", "no_matching_product"])
