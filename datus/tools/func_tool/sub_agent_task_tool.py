@@ -1441,6 +1441,7 @@ class SubAgentTaskTool:
                     "semantic_models",
                     "tokens_used",
                     "business_validation",
+                    "resumable",
                     "validation",
                     "reconciliation",
                     "task_description",

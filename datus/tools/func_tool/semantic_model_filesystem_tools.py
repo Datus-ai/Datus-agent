@@ -19,9 +19,10 @@ from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.semantic_tools.dosi.model import validate_declarations
 from datus.tools.semantic_tools.metric_identity import metric_definitions, prepare_metric_uids
 from datus.utils.memory_loader import apply_single_replacement
-from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
+from datus.utils.ossie_format import LEGACY_VERSION, load_osi_yaml, upgrade_document
 
 
 class SemanticModelFilesystemTools(FilesystemFuncTool):
@@ -153,14 +154,14 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 new_content, error = apply_single_replacement(content, old_string, new_string)
                 if error is not None:
                     return FuncToolResult(success=0, error=error)
-                document = yaml.safe_load(new_content)
+                document = load_osi_yaml(new_content)
             except UnicodeDecodeError:
                 return FuncToolResult(success=0, error=f"Cannot edit binary file: {resolved.display}")
             except (OSError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot edit OSI semantic model {resolved.display}: {exc}")
 
             try:
-                original_document = yaml.safe_load(content)
+                original_document = load_osi_yaml(content)
             except yaml.YAMLError:
                 original_document = None
             if isinstance(original_document, dict) and original_document.get("version") == LEGACY_VERSION:
@@ -186,6 +187,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:
+                validate_declarations(document, original_document)
                 identities_changed = prepare_metric_uids(document, original_document or {})
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
@@ -215,7 +217,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 before_metrics = metric_definitions(original_document)
                 after_metrics = metric_definitions(document)
                 changed_metrics = [
-                    (after_metrics.get(key) or before_metrics[key])["name"]
+                    key
                     for key in sorted(before_metrics.keys() | after_metrics.keys())
                     if before_metrics.get(key) != after_metrics.get(key)
                 ]

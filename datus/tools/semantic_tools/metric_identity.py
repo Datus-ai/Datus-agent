@@ -14,7 +14,7 @@ from typing import Any
 from cuid2 import Cuid
 
 from datus.storage.metric.store import normalize_metric_name
-from datus.utils.ossie_format import EXTENSIONS, extension_entries, upgrade_extensions
+from datus.utils.ossie_format import EXTENSIONS, detach_metric_lists, extension_entries, upgrade_extensions
 
 _UID_PATTERN = re.compile(r"[a-z0-9]{20,24}")
 _UID_GENERATOR = Cuid(length=24)
@@ -89,26 +89,20 @@ def ensure_metric_uid(metric: dict[str, Any], previous: dict[str, Any] | None = 
     return _set_metric_uid(metric, uid or _UID_GENERATOR.generate())
 
 
-def _named_metrics(document: Any) -> list[dict[str, Any]]:
-    """Read named metrics without collapsing entries; native validation checks structure."""
-    if not isinstance(document, dict):
-        return []
-    metrics = document.get("metrics", [])
-    if not isinstance(metrics, list):
-        return []
-    return [metric for metric in metrics if isinstance(metric, dict) and normalize_metric_name(metric.get("name"))]
+def _named_metrics(document: Any) -> list[tuple[str, dict[str, Any]]]:
+    from datus.tools.semantic_tools.dosi.model import iter_metrics
+
+    return [(name, metric) for name, metric, _ in iter_metrics(document)]
 
 
 def metric_definitions(document: Any) -> dict[str, dict[str, Any]]:
     """Index exact names so edits can repair a pre-existing case-insensitive conflict."""
-    return {str(metric["name"]).strip(): metric for metric in _named_metrics(document)}
+    return dict(_named_metrics(document))
 
 
-def _validate_metric_names(metrics: list[dict[str, Any]]) -> None:
-    """Reject names that would collide under the KB's datasource-local business key."""
+def _validate_metric_names(metrics: list[tuple[str, dict[str, Any]]]) -> None:
     owners: dict[str, str] = {}
-    for metric in metrics:
-        name = str(metric.get("name") or "").strip()
+    for name, _ in metrics:
         key = normalize_metric_name(name)
         if not key:
             continue
@@ -131,10 +125,11 @@ def validate_unique_metric_uids(metrics: Iterable[tuple[str, str]]) -> None:
         owners[uid] = name
 
 
-def validate_metric_uids(metrics: list[dict[str, Any]]) -> None:
+def validate_metric_uids(metrics: list[dict[str, Any]] | dict[str, Any]) -> None:
     """Reject conflicting names and identities within a model, allowing legacy missing ids."""
-    _validate_metric_names(metrics)
-    validate_unique_metric_uids((str(metric.get("name") or ""), metric_uid(metric)) for metric in metrics)
+    named = _named_metrics({"metrics": metrics} if isinstance(metrics, list) else metrics)
+    _validate_metric_names(named)
+    validate_unique_metric_uids((name, metric_uid(metric)) for name, metric in named)
 
 
 def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
@@ -144,13 +139,13 @@ def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
     for host generation at finalization. Finalization supplies no prior document
     and preserves every persisted UID while assigning missing ones.
     """
+    detach_metric_lists(document, shared_only=True)
     metrics = _named_metrics(document)
     _validate_metric_names(metrics)
     old_metrics = metric_definitions(previous)
     old_metrics_by_key: dict[str, list[dict[str, Any]]] = {}
     old_metrics_by_uid: dict[str, list[dict[str, Any]]] = {}
-    for metric in _named_metrics(previous):
-        name = str(metric["name"]).strip()
+    for name, metric in _named_metrics(previous):
         old_metrics_by_key.setdefault(normalize_metric_name(name), []).append(metric)
         try:
             uid = metric_uid(metric)
@@ -162,8 +157,7 @@ def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
             old_metrics_by_uid.setdefault(uid, []).append(metric)
 
     matched: dict[str, dict[str, Any]] = {}
-    for metric in metrics:
-        name = str(metric["name"]).strip()
+    for name, metric in metrics:
         old_metric = old_metrics.get(name)
         if old_metric is None:
             # A case-only rename can retain its UID when the old name is unambiguous.
@@ -176,8 +170,7 @@ def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
     # An explicit UID may identify a rename only when both sides are unambiguous
     # and the old definition is no longer matched to a retained metric.
     unmatched_by_uid: dict[str, list[str]] = {}
-    for metric in metrics:
-        name = str(metric["name"]).strip()
+    for name, metric in metrics:
         if name not in matched:
             _, payload = _extension(metric)
             uid = payload.get("uid")
@@ -190,13 +183,13 @@ def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
             matched[names[0]] = prior[0]
 
     changed = []
-    for metric in metrics:
+    for name, metric in metrics:
         if previous is None:
             updated = ensure_metric_uid(metric)
         else:
-            prior = matched.get(str(metric["name"]).strip())
+            prior = matched.get(name)
             updated = _set_metric_uid(metric, metric_uid(prior) if prior is not None else "")
         if updated:
-            changed.append(metric["name"])
-    validate_metric_uids(metrics)
+            changed.append(name)
+    validate_metric_uids(document)
     return changed

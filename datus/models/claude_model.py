@@ -1591,6 +1591,7 @@ class ClaudeModel(OpenAICompatibleModel):
                     output={
                         "raw_output": final_content,
                         **({"incomplete": True} if max_turns_exhausted or truncated else {}),
+                        **({"stop_reason": "max_turns"} if max_turns_exhausted else {}),
                         "sql_contexts": sql_contexts,
                         "usage": usage_info,
                     },

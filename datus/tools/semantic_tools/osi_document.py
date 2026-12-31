@@ -13,17 +13,16 @@ from __future__ import annotations
 
 import json
 import re
-from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from datus.tools.semantic_tools.dosi.model import DATUS_VENDOR, datus_payload, iter_semantic_models
+from datus.tools.semantic_tools.dosi.model import datus_payload, iter_scoped_metrics, iter_semantic_models
 from datus.tools.semantic_tools.metric_identity import validate_metric_uid, validate_unique_metric_uids
 from datus.utils.exceptions import DatusException, ErrorCode
-from datus.utils.ossie_format import EXTENSIONS, LEGACY_EXTENSIONS, dialect_entries, extension_entries
+from datus.utils.ossie_format import dialect_entries, extension_entries, load_osi_yaml
 
 _TEMPORAL_DATATYPES = frozenset({"Date", "Time", "DateTime", "DateTimeTz"})
 
@@ -118,46 +117,8 @@ def normalize_display_name(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
-class _OsiSafeLoader(yaml.SafeLoader):
-    _collections = {"model": ("metrics", "datasets"), "datasets": ("fields", EXTENSIONS, LEGACY_EXTENSIONS)}
-
-    def construct_document(self, node: yaml.Node) -> Any:
-        # The document is composed but SafeLoader has not converted scalars yet.
-        return super().construct_document(self._preserve_labels(node, "model"))
-
-    def _preserve_labels(self, node: yaml.Node, section: str) -> yaml.Node:
-        if not isinstance(node, yaml.MappingNode):
-            return node
-
-        # Aliases share nodes. Copy each container on the semantic path so
-        # references in free-form metadata retain their original YAML types.
-        result = copy(node)
-        result.value = node.value.copy()
-        self.flatten_mapping(result)
-        if section in (EXTENSIONS, LEGACY_EXTENSIONS):
-            vendor = next((v for k, v in reversed(result.value) if k.value == "vendor_name"), None)
-            if not isinstance(vendor, yaml.ScalarNode) or vendor.value.upper() != DATUS_VENDOR:
-                return node
-
-        for index, (key, value) in enumerate(result.value):
-            if key.value in self._collections.get(section, ()) and isinstance(value, yaml.SequenceNode):
-                sequence = copy(value)
-                sequence.value = [self._preserve_labels(item, key.value) for item in value.value]
-                result.value[index] = (key, sequence)
-            elif section in (EXTENSIONS, LEGACY_EXTENSIONS) and key.value == "data":
-                result.value[index] = (key, self._preserve_labels(value, "data"))
-            elif section in ("metrics", "fields", "data") and key.value == "display_name":
-                if isinstance(value, yaml.ScalarNode) and value.tag != "tag:yaml.org,2002:null":
-                    result.value[index] = (key, yaml.ScalarNode("tag:yaml.org,2002:str", value.value))
-        return result
-
-
 def _load_osi_yaml(path: Path, *, multiple: bool = False) -> Any:
-    """Preserve the caller's single-document or publication-stream boundary."""
-    with path.open(encoding="utf-8") as handle:
-        if multiple:
-            return list(yaml.load_all(handle, Loader=_OsiSafeLoader))
-        return yaml.load(handle, Loader=_OsiSafeLoader)
+    return load_osi_yaml(path.read_text(encoding="utf-8"), multiple=multiple)
 
 
 def _extension_payload(node: dict[str, Any]) -> dict[str, Any]:
@@ -326,11 +287,11 @@ def _relationship(node: dict[str, Any]) -> OsiRelationship:
     )
 
 
-def _metric(node: dict[str, Any], dataset_names: list[str]) -> OsiMetric:
+def _metric(node: dict[str, Any], dataset_names: list[str], full_name: str, owner: str | None) -> OsiMetric:
     payload = _extension_payload(node)
     expression = _expression(node)
     datasets = _names(payload.get("datasets"))
-    dataset = str(payload.get("dataset") or "") or None
+    dataset = owner or str(payload.get("dataset") or "") or None
     if dataset:
         datasets = [dataset]
     elif not datasets and expression:
@@ -357,7 +318,7 @@ def _metric(node: dict[str, Any], dataset_names: list[str]) -> OsiMetric:
 
     subject_path = payload.get("subject_path")
     return OsiMetric(
-        name=str(node.get("name") or ""),
+        name=full_name,
         description=str(node.get("description") or ""),
         expression=expression,
         dataset=dataset,
@@ -437,9 +398,8 @@ def _parse_osi_metadata(model: dict[str, Any]) -> OsiDocument:
     """Project one OSI model without enforcing publication-time UID constraints."""
     datasets_raw = [item for item in model.get("datasets") or [] if isinstance(item, dict)]
     relationships_raw = [item for item in model.get("relationships") or [] if isinstance(item, dict)]
-    metrics_raw = [item for item in model.get("metrics") or [] if isinstance(item, dict)]
     dataset_names = [str(item.get("name") or "") for item in datasets_raw]
-    metrics = [_metric(item, dataset_names) for item in metrics_raw]
+    metrics = [_metric(item, dataset_names, name, owner) for owner, name, item, _ in iter_scoped_metrics(model)]
     return OsiDocument(
         name=str(model.get("name") or ""),
         datasets=[_dataset(item) for item in datasets_raw],

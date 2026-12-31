@@ -607,3 +607,103 @@ async def test_whole_model_deletion_honors_internal_path_rules(file_context, pro
     else:
         with pytest.raises(PermissionDeniedException):
             await hooks.on_tool_start(ctx, None, tool)
+
+
+@pytest.mark.asyncio
+async def test_local_metric_tools_keep_owners_and_dataset_edits_disjoint(bound_editor):
+    editor, target, bind = bound_editor
+    tools = {tool.name: tool for tool in editor.available_tools()}
+
+    async def invoke(name, **kwargs):
+        return await tools[name].on_invoke_tool(None, json.dumps({"path": target.name, **kwargs}))
+
+    local = {"name": "total", "expression": {"sql": "SUM(amount)"}, "display_name": "ON"}
+    args = {"metrics_json": [local], "dataset": "orders"}
+    assert (await invoke("upsert_osi_metrics", **args))["result"]["created"] == ["orders.total"]
+    assert (await invoke("upsert_osi_metrics", **args))["result"]["unchanged"] == ["orders.total"]
+    dataset = yaml.safe_load(target.read_text())["datasets"][0]
+    assert (await invoke("upsert_osi_datasets", datasets_json=[dataset]))["result"]["unchanged"] == ["orders"]
+    saved = target.read_bytes()
+    for change in [
+        {"dataset": "absent", "metrics_json": [local]},
+        {"metrics_json": [dict(local, name="orders.total")]},
+    ]:
+        assert not (await invoke("upsert_osi_metrics", **change))["success"]
+    for replacement in [dict(dataset, metrics=[]), dict(dataset, name="returns")]:
+        rejected = await invoke("upsert_osi_datasets", datasets_json=[replacement])
+        assert not rejected["success"] and "upsert_osi_metrics" in rejected["error"]
+    assert target.read_bytes() == saved
+    existing = dataset.pop("metrics")
+    assert (await invoke("upsert_osi_datasets", datasets_json=[dict(dataset, description="Details")]))["success"]
+    assert yaml.safe_load(target.read_text())["datasets"][0]["metrics"] == existing
+    result = await invoke("delete_osi_metrics", metric_names=["ORDERS.Total"])
+    assert result["result"]["deleted"] == ["orders.total"]
+    assert result["result"]["remaining"] == ["revenue"]
+    assert editor.workspace.target_state.touched_metric_names == ["orders.total"]
+
+
+@pytest.mark.parametrize("key", ["derive", "window", "lod", "fill_nulls_with", "time_dimension", "filter", "params"])
+def test_local_metric_unsupported_execution_data_never_reaches_disk(bound_editor, key):
+    editor, target, _ = bound_editor
+    old = target.read_bytes()
+    metric = {
+        "name": "total",
+        "expression": {"sql": "SUM(amount)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {key: 0}}],
+    }
+    result = editor.upsert_osi_metrics(target.name, [metric], dataset="orders")
+    assert not result.success and key in result.error and "dataset-scoped" in result.error
+    assert target.read_bytes() == old
+
+
+def test_dataset_deletion_records_only_removed_local_metrics(bound_editor):
+    editor, target, bind = bound_editor
+    model = yaml.safe_load(target.read_text())
+    local = [{"name": "count", "expression": {"sql": "COUNT(*)"}}]
+    model["datasets"][0]["metrics"] = local
+    model["datasets"].append({"name": "returns", "source": "returns", "metrics": local})
+    target.write_text(yaml.safe_dump(model))
+    bind()
+    deleted = editor.delete_osi_datasets(target.name, ["Returns"])
+    assert deleted.success == 1, deleted.error
+    assert editor.workspace.target_state.touched_metric_names == ["returns.count"]
+    assert yaml.safe_load(target.read_text())["datasets"][0]["metrics"] == local
+
+
+@pytest.mark.parametrize("dataset, expected", [(" orders ", "orders.total"), ("   ", "total")])
+def test_metric_upsert_trims_dataset_selector(bound_editor, dataset, expected):
+    editor, target, _ = bound_editor
+    metric = {"name": "total", "expression": {"sql": "COUNT(*)"}}
+    result = editor.upsert_osi_metrics(target.name, [metric], dataset=dataset)
+    assert result.success == 1, result.error
+    assert result.result["created"] == [expected]
+    assert editor.workspace.target_state.touched_metric_names == [expected]
+    model = yaml.safe_load(target.read_text())
+    owner = model["datasets"][0] if dataset.strip() else model
+    assert owner["metrics"][-1]["name"] == "total"
+
+
+@pytest.mark.parametrize("datasets", [None, 42, {"name": "orders"}])
+def test_metric_upsert_rejects_malformed_datasets_without_writing(bound_editor, datasets):
+    editor, target, bind = bound_editor
+    model = yaml.safe_load(target.read_text())
+    model["datasets"] = datasets
+    target.write_text(yaml.safe_dump(model))
+    bind()
+    original = target.read_bytes()
+    result = editor.upsert_osi_metrics(
+        target.name, [{"name": "total", "expression": {"sql": "COUNT(*)"}}], dataset="orders"
+    )
+    assert result.success == 0 and "datasets must be a list" in result.error
+    assert target.read_bytes() == original
+
+
+def test_empty_metrics_on_dataset_without_metrics_preserves_yaml(bound_editor):
+    editor, target, _ = bound_editor
+    original = target.read_bytes()
+    dataset = yaml.safe_load(original)["datasets"][0]
+    result = editor.upsert_osi_datasets(target.name, [dict(dataset, metrics=[])])
+    assert result.success == 1, result.error
+    assert result.result["unchanged"] == ["orders"]
+    assert result.result["updated"] == []
+    assert target.read_bytes() == original

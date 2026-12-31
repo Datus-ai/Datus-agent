@@ -45,6 +45,17 @@ class OsiSemanticModelTargetState:
     artifact_snapshot_existed: bool = False
     artifact_snapshot_mode: Optional[int] = None
     artifact_deleted: bool = False
+    restored_from_checkpoint: bool = False
+
+    def is_resumed_creation(self, path: Path, model_name: str) -> bool:
+        """A repeated create name can update only the exact restored new-file draft."""
+        return (
+            self.restored_from_checkpoint
+            and not self.artifact_snapshot_existed
+            and self.artifact_snapshot_path == self.selected_path == str(path)
+            and self.planned is not None
+            and self.planned["semantic_model_name"] == model_name
+        )
 
     def require_editable(self) -> None:
         if self.artifact_deleted:
@@ -59,6 +70,7 @@ class OsiSemanticModelTargetState:
 
     def reset(self) -> None:
         self.clear_target()
+        self.restored_from_checkpoint = False
         self.touched_metric_names = []
         self.touched_dataset_names = []
         self.planned_dataset_names = []

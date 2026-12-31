@@ -2176,3 +2176,27 @@ class TestCodexSystemPromptPlacement:
             "user",
             "assistant",
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("construction", [True, False])
+async def test_stream_turn_limit_has_structured_error(model_config, mock_oauth, monkeypatch, construction):
+    from agents.exceptions import MaxTurnsExceeded
+
+    from datus.models.codex_model import CodexModel
+
+    model = CodexModel(model_config=model_config)
+    error = MaxTurnsExceeded("exhausted")
+    runner = MagicMock()
+    if construction:
+        runner.side_effect = error
+    else:
+        runner.return_value.is_complete = False
+        runner.return_value.stream_events.side_effect = error
+    monkeypatch.setattr("datus.models.codex_model.Runner.run_streamed", runner)
+    with pytest.raises(DatusException) as caught:
+        async for _ in model.generate_with_tools_stream(prompt="test", tools=[], max_turns=4):
+            pass
+    assert caught.value.code == ErrorCode.MODEL_MAX_TURNS_EXCEEDED
+    assert caught.value.message_args == {"max_turns": 4}
+    assert runner.call_count == 1

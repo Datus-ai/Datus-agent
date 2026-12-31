@@ -79,3 +79,21 @@ def test_semantic_delivery_prompt_follows_mounted_tool(mounted, interactive, ins
     )
     assert instruction in text
     assert ("reply in natural Markdown" in text) is interactive
+
+
+def test_modeling_delegation_and_yaml_contract():
+    manager = get_prompt_manager()
+    chat = manager.render_template(template_name="chat_system", prompt_version="1.3", has_task_tool=True)
+    delegation = chat.split("## Delegation", 1)[1]
+    assert "requirements verbatim without adding restrictions" in delegation
+    assert "its own validation and reconciliation" in delegation
+    assert "existing `session_id`" in delegation
+    assert "Batch independent read-only calls" in delegation
+    assert "serialize dependent edits, validation, and delivery" in delegation
+    modeling = manager.render_template(
+        template_name="semantic_modeling_system",
+        authoring_scope="full",
+        current_datasource="orders",
+        kind_subdir="subject/semantic_models/orders",
+    )
+    assert "Do not use YAML anchors (&) or aliases (*)" in modeling

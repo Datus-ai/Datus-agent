@@ -28,8 +28,10 @@ from datus.storage.semantic_model.artifact_file import (
 )
 from datus.tools.func_tool.base import FuncToolResult, tool_schema
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.semantic_tools.dosi.model import iter_metrics
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.utils.loggings import get_logger
+from datus.utils.ossie_format import load_osi_yaml
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
@@ -320,7 +322,7 @@ def _repair_model_inventory(model_text: bytes, model_name: str, model_file: str)
     from datus.utils.sql_utils import strip_sql_comments
 
     try:
-        document = yaml.safe_load(model_text)
+        document = load_osi_yaml(model_text)
     except yaml.YAMLError as exc:
         raise ValueError(f"Cannot read YAML for model repair from {model_file}: {exc}") from exc
     if not isinstance(document, dict) or document.get("name") != model_name or "datasets" not in document:
@@ -384,12 +386,12 @@ def _repair_model_inventory(model_text: bytes, model_name: str, model_file: str)
             ],
             "metrics": [
                 {
-                    "name": metric["name"],
+                    "name": name,
                     "action": "reuse",
                     "definition": metric.get("description"),
                     "kind": "derived" if {"derive", "window"} & datus_payload(metric).keys() else "atomic",
                 }
-                for metric in named_objects(document.get("metrics"))
+                for name, metric, _ in iter_metrics(document)
             ],
             "relationships": relationships,
         },

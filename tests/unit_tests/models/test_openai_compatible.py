@@ -2535,3 +2535,28 @@ async def test_streamed_tool_error_is_yielded_while_sdk_batch_is_pending(monkeyp
             result.cancel.assert_called_once()
         finally:
             release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("construction", [True, False])
+async def test_stream_turn_limit_has_structured_error(monkeypatch, construction):
+    from agents import Agent
+    from agents.exceptions import MaxTurnsExceeded
+
+    model = _make_model()
+    monkeypatch.setattr(model, "_build_agent", lambda **kwargs: Agent(name="test"))
+    monkeypatch.setattr(model, "_build_run_config", lambda **kwargs: None)
+    error = MaxTurnsExceeded("exhausted")
+    runner = MagicMock()
+    if construction:
+        runner.side_effect = error
+    else:
+        runner.return_value.is_complete = False
+        runner.return_value.stream_events.side_effect = error
+    monkeypatch.setattr("datus.models.openai_compatible.Runner.run_streamed", runner)
+    with pytest.raises(DatusException) as caught:
+        async for _ in model.generate_with_tools_stream(prompt="test", tools=[], max_turns=4):
+            pass
+    assert caught.value.code == ErrorCode.MODEL_MAX_TURNS_EXCEEDED
+    assert caught.value.message_args == {"max_turns": 4}
+    assert runner.call_count == 1
