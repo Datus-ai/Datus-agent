@@ -121,9 +121,12 @@ def supports_interactive_plan_mode(name: str, agent_config: "AgentConfig") -> bo
         if definition is not None:
             from datus.agent.node.configurable_scope import ConfigurableScope
             from datus.agent.node.configurable_tools import resolve_native_tool_ids
+            from datus.agent.semantic_authoring_session import requests_semantic_authoring
 
             writer = "filesystem_tools.write_file"
-            if writer not in resolve_native_tool_ids(definition.spec.tools):
+            tools = resolve_native_tool_ids(definition.spec.tools)
+            # Semantic authoring replaces the filesystem with one that excludes raw writes.
+            if writer not in tools or requests_semantic_authoring(tools):
                 return False
 
             scope = ConfigurableScope(definition.spec, agent_config)
@@ -133,7 +136,7 @@ def supports_interactive_plan_mode(name: str, agent_config: "AgentConfig") -> bo
 
         node = agent_config.sub_agent_config(name) or {}
         return supports_plan_mode(kind, node.get("tools"))
-    except (DatusException, ValueError):
+    except (DatusException, TypeError, ValueError):
         # One invalid definition must not prevent discovery of the other agents.
         return False
 

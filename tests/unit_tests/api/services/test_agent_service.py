@@ -579,6 +579,19 @@ class TestListAgents:
         builtin_agents = [a for a in result.data["agents"] if a["type"] == "builtin"]
         assert len(builtin_agents) == len(_available_builtin_subagents(real_agent_config))
 
+    async def test_malformed_type_does_not_block_agent_discovery(self, real_agent_config):
+        real_agent_config.agentic_nodes = {
+            "malformed": {"type": ["gen_sql"]},
+            "valid": {"type": "gen_sql"},
+        }
+
+        result = await AgentService().list_agents(real_agent_config)
+
+        assert result.success is True
+        agents = {agent["id"]: agent for agent in result.data["agents"]}
+        assert agents["malformed"]["supports_plan_mode"] is False
+        assert agents["valid"]["supports_plan_mode"] is True
+
     async def test_plan_capability_matches_detail_and_effective_node(self, real_agent_config):
         svc = AgentService()
         real_agent_config.agentic_nodes = {
@@ -591,6 +604,11 @@ class TestListAgents:
             "drafts": {
                 "type": "configurable",
                 "tools": ["filesystem_tools.write_file"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "author": {
+                "type": "configurable",
+                "tools": ["filesystem_tools.write_file", "upsert_osi_metrics"],
                 "scoped_context": {"project_files": [".datus/plans/**"]},
             },
             "editor": {
@@ -623,6 +641,7 @@ class TestListAgents:
             "legacy": True,
             "custom": False,
             "drafts": True,
+            "author": False,
             "editor": False,
             "docs": False,
             "semantic_modeling": False,
