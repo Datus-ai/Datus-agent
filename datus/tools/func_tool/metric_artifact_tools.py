@@ -209,6 +209,7 @@ def execute_metric_artifact_query(
     )
     compile_query = runtime.compile_for_sql_execution if native_required else runtime.query_metrics
     arguments["expected_model"] = (binding["model_path"], binding["model_revision"])
+    arguments["expected_ontology_signature"] = binding.get("ontology_signature")
     compiled = run_async(compile_query(**arguments))
     sql = (compiled.metadata or {}).get("sql")
     if not isinstance(sql, str) or not sql.strip():

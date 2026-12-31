@@ -583,19 +583,24 @@ class MetricInfo:
 class MetricCatalog:
     model_names: tuple[str, ...]
     model_identity: tuple[str, str]
+    ontology_signature: tuple[int, ...] | None
     metrics: Mapping[str, MetricInfo]
 
 
 class _EngineRevision:
     """Pin model names and lazy routing metadata to the exact native engine."""
 
-    def __init__(self, engine: Any, document: dict[str, Any], model_file: str):
+    def __init__(
+        self,
+        engine: Any,
+        document: dict[str, Any],
+        model_identity: tuple[str, str],
+        ontology_signature: tuple[int, ...] | None,
+    ):
         self.engine = engine
         self.model_names = tuple(document_model_names(document))
-        # Inside the same before/after signature check as the engine build.
-        # Hash raw bytes because model snapshots preserve original line endings.
-        path = Path(model_file).resolve()
-        self.model_identity = (str(path), hashlib.sha256(path.read_bytes()).hexdigest())
+        self.model_identity = model_identity
+        self.ontology_signature = ontology_signature
         self._catalog: MetricCatalog | None = None
         self._lock = threading.Lock()
 
@@ -613,7 +618,9 @@ class _EngineRevision:
                         index[name] = MetricInfo(
                             tuple(row.get("datasets") or ()), bool(row.get("window_family")), tuple(dependencies)
                         )
-                self._catalog = MetricCatalog(self.model_names, self.model_identity, MappingProxyType(index))
+                self._catalog = MetricCatalog(
+                    self.model_names, self.model_identity, self.ontology_signature, MappingProxyType(index)
+                )
             return self._catalog
 
 
@@ -772,7 +779,8 @@ class EngineHandle:
                         return self._revision
                 revision, error = None, None
                 try:
-                    revision = self._build(config, model_file)
+                    # Pin the same dependency stats that guard this engine build.
+                    revision = self._build(config, model_file, ontology_signature=before[-1])
                 except SemanticCoreException as exc:
                     error = exc
                 if before != signature():
@@ -790,7 +798,9 @@ class EngineHandle:
             self._model_signature = None
             raise SemanticCoreException(f"model inputs changed repeatedly while loading {model_file!r}; retry")
 
-    def _build(self, config: DosiConfig, model_file: str) -> _EngineRevision:
+    def _build(
+        self, config: DosiConfig, model_file: str, *, ontology_signature: tuple[int, ...] | None
+    ) -> _EngineRevision:
         binding = load_binding()
         try:
             ontology_kwargs: dict[str, Any] = {}
@@ -808,6 +818,7 @@ class EngineHandle:
             parse_error = None
             try:
                 document, text = load_document_source(model_file)
+                model_identity = (str(Path(model_file).resolve()), hashlib.sha256(text.encode("utf-8")).hexdigest())
             except OSError as exc:
                 raise SemanticCoreException(f"cannot read semantic model {model_file!r}: {exc}") from exc
             except (TypeError, ValueError, yaml.YAMLError) as exc:
@@ -837,7 +848,7 @@ class EngineHandle:
             findings = legacy_window_findings(document)
             if findings:
                 raise SemanticCoreException(legacy_window_error(findings))
-            return _EngineRevision(engine, document, model_file)
+            return _EngineRevision(engine, document, model_identity, ontology_signature)
         except TypeError as exc:
             if config.mapping_path and "mapping_path" in str(exc):
                 raise SemanticCoreException(
@@ -1044,6 +1055,15 @@ def evict_shared_engine_handles(model_path: str | Path) -> int:
 
 def shared_engine_handle(config: DosiConfig) -> EngineHandle:
     """Reuse native engines across tools, discovery and standalone API requests."""
+    # A shared handle can outlive its caller's working directory. Pin relative
+    # paths without dereferencing symlinks used for model replacement.
+    paths = {
+        key: str(Path(path).absolute())
+        for key in ("semantic_model_path", "ontology_dir", "ontology_path", "mapping_path")
+        if (path := getattr(config, key)) and not Path(path).is_absolute()
+    }
+    if paths:
+        config = config.model_copy(update=paths)
     values = config.model_dump(mode="json")
     if values.get("semantic_model_path"):
         values["semantic_model_path"] = str(Path(values["semantic_model_path"]).resolve())

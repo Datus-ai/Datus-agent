@@ -2215,6 +2215,19 @@ def test_transient_type_error_does_not_cache_visible_only_metrics(make_runtime, 
     assert calls == [True, True]
 
 
+def test_shared_relative_model_stays_in_original_directory(model_file, monkeypatch, make_runtime):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    monkeypatch.chdir(model_file.parent)
+    first = DosiRuntime(DosiConfig(semantic_model_path=model_file.name)).artifact_metric_binding("revenue")
+    other = model_file.parent / "other"
+    other.mkdir()
+    (other / model_file.name).write_bytes(model_file.read_bytes() + b"# different model\n")
+    monkeypatch.chdir(other)
+    assert make_runtime().artifact_metric_binding("revenue") == first
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("relative_first", [True, False])
 async def test_binding_accepts_equivalent_paths_but_checks_revision(model_file, monkeypatch, relative_first):

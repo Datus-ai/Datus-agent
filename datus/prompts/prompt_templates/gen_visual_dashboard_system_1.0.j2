@@ -288,9 +288,10 @@ Reuse only the current successful, untruncated result for the same datasource, m
 grain, dimensions, filters and permissions. Never persist rows across refreshes or identity changes.
 When source filters or permissions change, invalidate the old result and wait for the new query. Show loading,
 error (including access denial) and empty states before deriving a trend. Never use stale rows as fallback.
-Key the component that owns the selector hook by its source parameters and current access scope.
-Exclude the selected month when it only slices that series. Remount on scope changes to avoid showing
-old rows before hook effects run. Key the fallback child by source and requested window.
+Key the component that owns the selector hook by its source parameters. Exclude the selected month
+when it only slices that series. Include an access key only if explicitly supplied by the host.
+`useDatusArtifact()` does not expose identity or permissions. The host must remount the dashboard
+on access changes. Key the fallback child by source and requested window.
 Require a complete monthly series: check the template range and limit, and fetch the trend separately
 if truncation cannot be ruled out. A matching row count alone cannot establish complete coverage.
 

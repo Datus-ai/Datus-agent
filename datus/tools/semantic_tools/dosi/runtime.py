@@ -613,14 +613,17 @@ class DosiRuntime:
         metric = catalog.metrics.get(metric_name)
         if metric is None:
             raise SemanticCoreException("Metric is absent from the compiled model")
-        return {
+        binding: dict[str, Any] = {
             "datasets": list(metric.datasets),
             # Shared handles are keyed by resolved path, independent of which
-            # runtime opened the engine first. Resolve off the event loop here.
+            # runtime opened the engine first. Keep resolution out of query_metrics.
             "model_path": str(Path(path).resolve()),
             "model_revision": catalog.model_identity[1],
             "datasource": self.datasource or handle.profile_name or "default",
         }
+        if catalog.ontology_signature is not None:
+            binding["ontology_signature"] = catalog.ontology_signature
+        return binding
 
     async def compile_for_sql_execution(self, **arguments: Any) -> QueryResult:
         """Compile for a host that applies policies at its final SQL boundary.
@@ -648,6 +651,7 @@ class DosiRuntime:
         params: Optional[Dict[str, Any]] = None,
         context_filter: Optional[str] = None,
         expected_model: tuple[str, str] | None = None,
+        expected_ontology_signature: tuple[int, ...] | None = None,
     ) -> QueryResult:
         identity = resolve_dosi_impersonation(self.config)
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
@@ -655,7 +659,9 @@ class DosiRuntime:
         handle = await asyncio.to_thread(self._handle_for_metrics, metrics)
         if where or context_filter or expected_model is not None:
             engine, snapshot = await asyncio.to_thread(handle.get_with_catalog)
-            if expected_model is not None and snapshot.model_identity != expected_model:
+            if expected_model is not None and (
+                snapshot.model_identity != expected_model or snapshot.ontology_signature != expected_ontology_signature
+            ):
                 raise SemanticCoreException("Metric model changed after binding. Retry the query.")
             catalog = snapshot.metrics
         else:

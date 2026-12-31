@@ -199,6 +199,51 @@ class TestBindingCapability:
         assert binding_supports_ontology() is False
 
 
+@pytest.mark.asyncio
+async def test_bound_ontology_is_stable_across_independent_compilers(tmp_path, ontology_binding):
+    models, ontologies = _layout(tmp_path)
+    runtime = DosiRuntime(DosiConfig(semantic_models_path=str(models), ontology_dir=str(ontologies)))
+    binding = runtime.artifact_metric_binding("revenue")
+    result = await runtime.compile_for_sql_execution(
+        metrics=["revenue"],
+        dry_run=True,
+        expected_model=(binding["model_path"], binding["model_revision"]),
+        expected_ontology_signature=binding["ontology_signature"],
+    )
+    assert result.metadata["sql"]
+
+
+@pytest.mark.parametrize("edited", ["aviation.ontology.yaml", "aviation-aviation.mapping.yaml"])
+def test_artifact_rechecks_ontology_after_policy(tmp_path, ontology_binding, monkeypatch, edited):
+    from datus.schemas.metric_artifact_query import MetricQueryRequest
+    from datus.tools.func_tool.metric_artifact_tools import execute_metric_artifact_query
+    from datus.tools.policy_runtime import PolicyRuntime
+
+    models, ontologies = _layout(tmp_path)
+    runtime = DosiRuntime(DosiConfig(semantic_models_path=str(models), ontology_dir=str(ontologies)))
+    metric = {"name": "revenue", "path": ["Sales"]}
+    semantic = SimpleNamespace(runtime=runtime, metric_record=lambda **kw: SimpleNamespace(success=True, result=metric))
+    original = PolicyRuntime.before_metric_read
+
+    def change_dependency(self, **kwargs):
+        decision = original(self, **kwargs)
+        path = ontologies / edited
+        path.write_bytes(path.read_bytes() + b"# edited after policy\n")
+        return decision
+
+    monkeypatch.setattr(PolicyRuntime, "before_metric_read", change_dependency)
+    with pytest.raises(SemanticCoreException, match="changed after binding"):
+        execute_metric_artifact_query(
+            MetricQueryRequest.model_validate({"metric": metric}),
+            semantic_tools=semantic,
+            db_tool=SimpleNamespace(
+                policy_context={}, _get_connector=lambda _: pytest.fail("unexpected warehouse read")
+            ),
+            project_root=tmp_path,
+        )
+    assert not any(engine.compile_calls for engine in FakeEngine.instances)
+
+
 # ---------------------------------------------------------------- loading
 
 
