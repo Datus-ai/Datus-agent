@@ -18,6 +18,7 @@ from datus.agent.node.node_factory import (
     _visible_subagent_names,
     create_interactive_node,
     create_node_input,
+    supports_plan_mode,
 )
 from datus.configuration.node_type import NodeType
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput, AskMetricsNodeResult
@@ -812,3 +813,21 @@ def test_explicit_analytics_kind_wins_over_the_other_analytics_name(real_agent_c
     node = create_interactive_node(name, real_agent_config, execution_mode="workflow")
     assert node.NODE_NAME == kind
     assert node.type == node.NODE_NAME
+
+
+@pytest.mark.parametrize(
+    "node_type, tools, expected",
+    [
+        ("chat", None, True),
+        ("chat", "db_tools.*, filesystem_tools", True),
+        ("gen_sql", "db_tools.*", True),
+        ("gen_sql", "filesystem_tools.edit_file", False),
+        ("gen_sql", ["filesystem_tools.write_file"], True),
+        ("analytics_builder", [], False),
+        ("analytics_builder", ["filesystem_tools.*"], True),
+        ("analytics_explorer", "filesystem_tools.*", False),
+        ("ask_report", None, False),
+    ],
+)
+def test_plan_mode_respects_node_defaults_and_host_tool_selection(node_type, tools, expected):
+    assert supports_plan_mode(node_type, tools) is expected

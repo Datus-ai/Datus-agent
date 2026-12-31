@@ -8,6 +8,7 @@ Shared factory functions for creating interactive agentic nodes and their inputs
 Used by CLI print mode and interactive REPL to avoid duplicating node creation logic.
 """
 
+from functools import cache
 from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from datus.schemas.at_context import AtContextInput, apply_at_context
@@ -16,10 +17,81 @@ from datus.utils.loggings import get_logger
 from datus.utils.node_utils import validate_node_class
 
 if TYPE_CHECKING:
+    from datus.agent.node.agentic_node import AgenticNode
     from datus.configuration.agent_config import AgentConfig
 
 
 logger = get_logger(__name__)
+
+
+@cache
+def _interactive_node_classes() -> dict[str, type["AgenticNode"]]:
+    """Resolve declared capabilities without constructing nodes or opening sessions."""
+    from datus.agent.node.analytics_agentic_node import AnalyticsBuilderAgenticNode, AnalyticsExplorerAgenticNode
+    from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
+    from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
+    from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+    from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
+    from datus.agent.node.explore_agentic_node import ExploreAgenticNode
+    from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
+    from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
+    from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
+    from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
+    from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
+    from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
+    from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
+    from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
+
+    return {
+        "analytics_builder": AnalyticsBuilderAgenticNode,
+        "analytics_explorer": AnalyticsExplorerAgenticNode,
+        "ask_dashboard": AskDashboardAgenticNode,
+        "ask_metrics": AskMetricsAgenticNode,
+        "ask_report": AskReportAgenticNode,
+        "chat": ChatAgenticNode,
+        "configurable": ConfigurableAgenticNode,
+        "decision_analysis": DecisionAnalysisAgenticNode,
+        "explore": ExploreAgenticNode,
+        "feedback": FeedbackAgenticNode,
+        "gen_job": GenJobAgenticNode,
+        "gen_skill": SkillCreatorAgenticNode,
+        "gen_sql": GenSQLAgenticNode,
+        "gen_sql_summary": SqlSummaryAgenticNode,
+        "gen_table": GenTableAgenticNode,
+        "gen_visual_dashboard": GenVisualDashboardAgenticNode,
+        "gen_visual_report": GenVisualReportAgenticNode,
+        "ontology_analyst": OntologyAnalystAgenticNode,
+        "semantic_modeling": SemanticModelingAgenticNode,
+    }
+
+
+def supports_plan_mode(node_type: str, tools: str | list[str] | tuple[str, ...] | None = None) -> bool:
+    """Whether a directly selected node can start a plan. Runtime permission checks still apply."""
+    from datus.tools.registry.subagent_policy import resolve_tools, tool_patterns
+
+    cls = _interactive_node_classes().get(node_type)
+    if cls is None or not cls.ALLOW_PLAN_MODE or cls.FILESYSTEM_READ_ONLY:
+        return False
+
+    # A new draft needs write_file. edit_file alone only works on an existing, nonempty draft.
+    if node_type == "analytics_builder":
+        return bool(resolve_tools(node_type, ["filesystem_tools.write_file"], configured=tools))
+
+    patterns = tool_patterns(tools)
+    filesystem = {p for p in patterns if p.partition(".")[0] == "filesystem_tools"}
+    if node_type == "gen_sql":
+        # GenSQL adds filesystem_tools.* unless a filesystem selection overrides it.
+        return not filesystem or bool(
+            filesystem & {"filesystem_tools", "filesystem_tools.*", "filesystem_tools.write_file"}
+        )
+    if node_type == "chat":
+        # Chat selects whole families even for individual method patterns.
+        return not patterns or bool(filesystem)
+    return True
 
 
 def _configured_agentic_node_names(agent_config: "AgentConfig") -> frozenset[str]:
