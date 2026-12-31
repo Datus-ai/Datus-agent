@@ -241,6 +241,28 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert metric_rag.get_metrics_size() == 1
     assert [item["name"] for item in metric_rag.search_all_metrics()] == ["revenue"]
 
+    node.authoring_session.begin_turn()
+    order_count = {
+        "name": "order_count",
+        "display_name": "ON",
+        "expression": {"sql": "COUNT(order_id)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"subject_path": ["sales", "orders"]}}],
+    }
+    local = node.semantic_model_editing_tools.upsert_osi_metrics(target, [order_count], dataset="orders")
+    assert local.success == 1, local.error
+    assert local.result["created"] == ["orders.order_count"]
+    assert node._finalize_selected_osi_artifact() == public_path
+    catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
+    assert catalog.success == 1, catalog.error
+    assert _catalog_names(catalog.result) == {"revenue", "orders.order_count"}
+    assert "- orders.order_count (ON)" in catalog.result
+    assert "- revenue (Gross sales) -- Total order revenue" in catalog.result
+    count = node.semantic_tools.query_metrics(metrics=["orders.order_count"])
+    assert count.success == 1, count.error
+    count_rows = csv.DictReader(io.StringIO(parse_query_result_text(count.result).csv))
+    assert [int(row["order_count"]) for row in count_rows] == [3]
+    assert {item["name"] for item in metric_rag.search_all_metrics()} == {"revenue", "orders.order_count"}
+
     runtime = node.semantic_tools.runtime
     source = runtime.read_metric_source("revenue")
     assert source.semantic_model == "orders_model"
@@ -249,6 +271,20 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     mutation = runtime.write_metric_source("revenue", yaml.safe_dump(edited, sort_keys=False))
     assert mutation.affected_paths == [source.file_path]
     assert runtime.read_metric_source("revenue").text.find("Edited order revenue") >= 0
+
+    local_source = runtime.read_metric_source("orders.order_count")
+    assert local_source.file_path == source.file_path
+    local_metric = yaml.safe_load(local_source.text)
+    assert local_metric["name"] == "order_count" and local_metric["display_name"] == "ON"
+    local_metric["description"] = "Number of orders"
+    updated = runtime.write_metric_source("orders.order_count", yaml.safe_dump(local_metric, sort_keys=False))
+    assert updated.affected_paths == [source.file_path]
+    assert yaml.safe_load(runtime.read_metric_source("orders.order_count").text) == local_metric
+    removed = runtime.delete_metric_source("orders.order_count")
+    assert removed.deleted is True and removed.affected_paths == [source.file_path]
+    remaining = yaml.safe_load(config.path_manager.project_root.joinpath(public_path).read_text())
+    assert not remaining["datasets"][0].get("metrics")
+    assert remaining["metrics"] == [edited]
 
     deletion = runtime.delete_metric_source("revenue")
     assert deletion.deleted is True
@@ -260,9 +296,9 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
 async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
     tmp_path, monkeypatch, restore_storage_defaults
 ):
-    """A delivery tool call publishes the authored model and its metric through the host."""
+    """A delivery tool call publishes both model-level and dataset-scoped metrics through the host."""
     target = "subject/semantic_models/orders/orders_model.yml"
-    summary = "Published the orders model with the revenue metric."
+    summary = "Published the orders model with revenue and order count."
     with isolated_connectors(), ModelServer().running() as server:
         config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
         config.active_profile_name = "dangerous"
@@ -274,12 +310,21 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 "dataset",
             ),
             tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric"),
+            tool_call(
+                "upsert_osi_metrics",
+                {
+                    "path": target,
+                    "dataset": "orders",
+                    "metrics_json": [{"name": "order_count", "expression": {"sql": "COUNT(order_id)"}}],
+                },
+                "order_count",
+            ),
             tool_call("validate_semantic", {"scope": "all"}, "validate"),
             tool_call("submit_semantic_delivery", {"status": "generated", "output": summary}, "delivery"),
-            answer("The revenue definition is ready for review."),
+            answer("The revenue and order count definitions are ready for review."),
         )
         node = SemanticModelingAgenticNode(agent_config=config, execution_mode="interactive")
-        node.input = SemanticNodeInput(user_message="Create and publish a total revenue metric for the orders table.")
+        node.input = SemanticNodeInput(user_message="Create and publish revenue and order count for the orders table.")
         try:
             actions = [action async for action in node.execute_stream(ActionHistoryManager())]
             successful_tools = {
@@ -300,7 +345,12 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 "order_id",
                 "region",
             }
-            assert [item["name"] for item in MetricRAG(config).search_all_metrics()] == ["revenue"]
+            assert sorted(item["name"] for item in MetricRAG(config).search_all_metrics()) == [
+                "orders.order_count",
+                "revenue",
+            ]
+            checkpoints = config.path_manager.project_root / ".datus" / "semantic_checkpoints"
+            assert not list(checkpoints.rglob("*.json"))
         finally:
             await node.aclose()
 
