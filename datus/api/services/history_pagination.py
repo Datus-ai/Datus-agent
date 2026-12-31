@@ -351,6 +351,7 @@ def get_history_page(
         if not window:
             return ChatHistoryPageData()
         result = service.get_history(session_id, user_id, window=window, read_conn=conn)
+        state = manager.load_context_state(session_id, read_conn=conn)
 
     read_stage("preview")
     if not result.success or result.data is None:
@@ -404,6 +405,9 @@ def get_history_page(
                     # Failed envelopes sometimes also retain the same raw result.
                     envelope["result"] = None
     return ChatHistoryPageData(
+        last_call_input_tokens=state.last_call_input_tokens if state else 0,
+        context_length=state.context_length if state else 0,
+        last_call_model=state.last_call_model if state else "",
         messages=messages,
         execution_context=result.data.execution_context,
         display_name=result.data.display_name,

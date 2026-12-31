@@ -189,14 +189,15 @@ class ContextState:
     after it is known to be unmeasured. ``last_call_model`` is the configured
     name of the model that reported the usage; another model counts differently.
 
-    The denominator is not stored — ``AgenticNode.context_length`` resolves the
-    active model's window on every access.
+    The measured window is a fallback for history clients without a model
+    catalog. Live requests always resolve the active model's window.
     """
 
     last_call_input_tokens: int = 0
     last_call_output_tokens: int = 0
     last_call_response_index: int = 0
     last_call_model: str = ""
+    context_length: int = 0
 
     def __post_init__(self) -> None:
         """Keep a negative occupancy unrepresentable.
@@ -206,7 +207,7 @@ class ContextState:
         occupancy in the status bar and a negative ratio in the compaction
         gate. Clamping here means no call site has to remember to.
         """
-        for name in _USAGE_COUNTS:
+        for name in (*_USAGE_COUNTS, "context_length"):
             setattr(self, name, max(0, getattr(self, name)))
 
     @classmethod
@@ -227,7 +228,8 @@ class ContextState:
         # reject it (and any non-int) so corrupted payloads fall back to 0.
         if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
             return cls()
-        return cls(*values, str(data.get("last_call_model") or ""))
+        length = data.get("context_length")
+        return cls(*values, str(data.get("last_call_model") or ""), length if type(length) is int else 0)
 
     @classmethod
     def load(cls, path: Path) -> "ContextState":

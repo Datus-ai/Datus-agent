@@ -281,6 +281,7 @@ class TestContextStatePersistence:
         data = json.loads(_state_path(node, "chat_session_ctxlegacy").read_text(encoding="utf-8"))
         assert data["context_state"] == {
             "last_call_input_tokens": 52_499,
+            "context_length": node.context_length or 0,
             "last_call_output_tokens": 310,
             "last_call_response_index": 3,
             "last_call_model": "gpt-4o",
@@ -294,7 +295,7 @@ class TestContextStatePersistence:
 
         rebuilt = _make_chat_node(real_agent_config, session_id="chat_session_ctx2")
         assert rebuilt._restored_context_used == 12_004
-        assert rebuilt.get_context_usage() == ContextState(12_004, 310, 3, "gpt-4o")
+        assert rebuilt.get_context_usage() == ContextState(12_004, 310, 3, "gpt-4o", node.context_length or 0)
 
     def test_fresh_session_restores_zero(self, chdir_tmp, real_agent_config):
         node = _make_chat_node(real_agent_config, session_id="chat_session_ctx_fresh")

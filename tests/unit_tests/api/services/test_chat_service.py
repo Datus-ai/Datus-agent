@@ -1012,8 +1012,7 @@ class TestChatServiceCompactSession:
     """Tests for compact_session."""
 
     async def test_compact_nonexistent_session(self, real_agent_config, mock_llm_create):
-        """compact_session auto-creates and compacts a fresh empty session — the call must
-        never raise, and the typed Result must round-trip the requested session_id."""
+        """Reject missing and empty sessions without creating any new history."""
         from datus.api.models.cli_models import CompactSessionInput
 
         svc = ChatService(
@@ -1024,8 +1023,50 @@ class TestChatServiceCompactSession:
         request = CompactSessionInput(session_id="nonexistent")
         result = await svc.compact_session(request)
 
-        assert result.success is True
-        assert result.data.session_id == "nonexistent"
+        assert not result.success and result.errorCode == "SESSION_EMPTY"
+        assert not svc.session_exists(request.session_id)
+        manager = SessionManager(session_dir=svc._session_dir)
+        manager.create_session(request.session_id)
+        result = await svc.compact_session(request)
+        assert not result.success and result.errorCode == "SESSION_EMPTY"
+
+    async def test_compact_reserves_the_session_until_cleanup(self, real_agent_config, mock_llm_create):
+        from datus.api.models.cli_models import CompactSessionInput, StreamChatInput
+
+        registry = ChatTaskManager()
+        service = ChatService(real_agent_config, task_manager=registry)
+        manager = SessionManager(session_dir=service._session_dir)
+        mock_llm_create._session_manager = manager
+        sid = "chat_session_concurrent"
+        await manager.create_session(sid).add_items([{"role": "user", "content": "Summarize sales"}])
+        registry._completed_tasks[sid] = ChatTask(session_id=sid, asyncio_task=None, user_id=None)
+        request = CompactSessionInput(session_id=sid)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def summarize(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return "Sales", 2
+
+        with patch("datus.agent.node.chat_agentic_node.ChatAgenticNode._summarize_items", summarize):
+            task = asyncio.create_task(service.compact_session(request))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                assert registry.is_session_busy(sid, None)
+                assert registry.has_active_tasks()
+                assert (await service.compact_session(request)).errorCode == "SESSION_BUSY"
+                with pytest.raises(ValueError, match="already running"):
+                    await registry.start_chat(real_agent_config, StreamChatInput(message="hello", session_id=sid))
+            finally:
+                release.set()
+                result = await task
+            assert result.data.success is True
+        assert not registry.is_session_busy(sid, None)
+        assert registry.get_task(sid) is None
+        await registry.start_chat(real_agent_config, StreamChatInput(message="hi", session_id=sid))
+        assert (await service.compact_session(request)).errorCode == "SESSION_BUSY"
+        await registry.shutdown()
 
     async def test_compact_persists_summary_into_session(self, real_agent_config, mock_llm_create):
         """Compaction must keep the database, recent user text and assistant recap.
@@ -1253,7 +1294,9 @@ def test_interrupted_review_history_preserves_user_text_and_frozen_tool_card(cha
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "summary_error", "setup_error", "cancel_summary", "cancel_cleanup"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "summary_error", "setup_error", "cancel_summary", "cancel_rewrite", "cancel_cleanup"]
+)
 async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_create, monkeypatch, outcome):
     import gc
 
@@ -1302,9 +1345,32 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
 
     gc_was_enabled = gc.isenabled()
     gc.disable()
-    runner = asyncio.create_task(ChatService(config).compact_session(CompactSessionInput(session_id="compact-leases")))
+    service = ChatService(config, task_manager=ChatTaskManager())
+    manager = SessionManager(session_dir=service._session_dir)
+    mock_llm_create._session_manager = manager
+    sid = "compact-leases"
+    session = manager.create_session(sid)
+    await session.add_items([{"role": "user", "content": "hello"}])
+    replay = ChatTask(session_id=sid, asyncio_task=None, user_id=None)
+    service._task_manager._completed_tasks[sid] = replay
+
+    if outcome == "cancel_rewrite":
+        replace_items = type(session).replace_items
+
+        async def cancel_after_commit(*args, **kwargs):
+            await replace_items(*args, **kwargs)
+            # Cancel the caller while the shielded rewrite finishes its bookkeeping.
+            runner.cancel()
+
+        monkeypatch.setattr(type(session), "replace_items", cancel_after_commit)
+
+    runner = asyncio.create_task(service.compact_session(CompactSessionInput(session_id=sid)))
     try:
-        if outcome.startswith("cancel_"):
+        if outcome == "cancel_rewrite":
+            with pytest.raises(asyncio.CancelledError):
+                await runner
+            assert "Summary of prior context" in str(await session.get_items())
+        elif outcome.startswith("cancel_"):
             barrier = summary_started if outcome == "cancel_summary" else cleanup_started
             waiter = asyncio.create_task(barrier.wait())
             try:
@@ -1331,6 +1397,9 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
                 assert result.data.success is (outcome == "success")
                 assert result.data.error == ("Compact failed" if outcome == "summary_error" else None)
         assert nodes
+        rewritten = outcome in {"success", "cancel_rewrite", "cancel_cleanup"}
+        assert service._task_manager.get_task(sid) is (None if rewritten else replay)
+        assert not service._task_manager.has_active_tasks()
         assert sum(pool._leases.values()) == 0
         with pool.acquire_conn(config.current_datasource) as connector:
             assert connector.execute_query("SELECT 1 AS ready", result_format="list").sql_return == [{"ready": 1}]
