@@ -17,11 +17,12 @@ if TYPE_CHECKING:
 
 
 _request_decisions: ContextVar[Mapping[str, Any] | None] = ContextVar("db_impersonation_decisions", default=None)
-_IMPERSONATION_MODES: dict[str, Literal["user", "role"]] = {
+_IMPERSONATION_MODES: dict[str, Literal["user", "role", "service_account"]] = {
     "trino": "user",
     "starrocks": "user",
     "postgresql": "role",
     "clickhouse": "role",
+    "bigquery": "service_account",
 }
 
 

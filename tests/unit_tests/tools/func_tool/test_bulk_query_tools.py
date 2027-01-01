@@ -290,6 +290,59 @@ def test_non_streaming_sqlite_exports_complete_results_in_batches(tmp_path, monk
         source.close()
 
 
+@pytest.mark.parametrize("max_rows", [1, 2])
+def test_bigquery_impersonation_uses_bounded_arrow_export(environment, monkeypatch, max_rows):
+    from contextlib import contextmanager
+
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, source, _, root = environment
+    tool.agent_config.datasource_configs = {"source": {"type": "bigquery", "impersonation_required": True}}
+    tool.agent_config.bulk_query["max_rows"] = max_rows
+    target = "reader@test-project.iam.gserviceaccount.com"
+    decision = {
+        "datasourceId": "source",
+        "datasourceName": "source",
+        "dialect": "bigquery",
+        "status": "resolved",
+        "mode": "service_account",
+        "target": target,
+    }
+    connector = Mock(dialect="bigquery", supports_impersonation=True, supports_streaming_read=True)
+
+    @contextmanager
+    def session(identity):
+        assert (identity.mode, identity.target) == ("service_account", target)
+        connector.supports_streaming_read = False
+        try:
+            yield
+        finally:
+            connector.supports_streaming_read = True
+
+    def read(sql, *, result_format):
+        assert connector.supports_streaming_read is False
+        return source.execute_query(sql, result_format=result_format)
+
+    connector.impersonated_session = session
+    connector.execute_query.side_effect = read
+    monkeypatch.setattr(tool, "_get_connector", lambda *args: connector)
+    sql = "SELECT 1 AS id UNION ALL SELECT 2 AS id ORDER BY id"
+    with db_impersonation_scope({"version": 1, "datasources": {"source": decision}}):
+        result = tool.export_query(sql, "orders.parquet")
+
+    connector.execute_query.assert_called_once_with(sql, result_format="arrow")
+    connector.iter_query_batches.assert_not_called()
+    assert connector.supports_streaming_read is True
+    if max_rows == 1:
+        assert result.success == 0
+        assert "max_rows" in result.error
+        assert not (root / "orders.parquet").exists()
+    else:
+        assert result.success == 1, result.error
+        assert result.result["read_mode"] == "buffered"
+        assert pq.read_table(root / "orders.parquet").to_pydict() == {"id": [1, 2]}
+
+
 @pytest.mark.parametrize("limit", ["max_rows", "max_bytes", "max_batch_bytes"])
 def test_buffered_export_preserves_limits_and_never_publishes_partial_files(environment, monkeypatch, limit):
     tool, source, _, root = environment

@@ -112,12 +112,12 @@ def adapter_impersonation_scope(connector, identity, *, sql_policy: bool = False
         return
 
     dialect = canonical_impersonation_dialect(str(connector.dialect).lower())
-    if dialect not in {"starrocks", "trino", "postgresql", "clickhouse"} or not getattr(
+    if dialect not in {"starrocks", "trino", "postgresql", "clickhouse", "bigquery"} or not getattr(
         connector, "supports_impersonation", False
     ):
         raise impersonation_refusal("the installed database adapter lacks impersonation support")
     # StarRocks policy probes and the final query must share the exclusive session.
-    if dialect == "postgresql" or (dialect == "starrocks" and sql_policy):
+    if dialect in {"postgresql", "bigquery"} or (dialect == "starrocks" and sql_policy):
         scope = getattr(connector, "impersonated_session", None)
     else:
         scope = getattr(connector, "impersonation_scope", None)
