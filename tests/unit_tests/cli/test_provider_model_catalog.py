@@ -980,6 +980,43 @@ class TestResolveProviderModels:
 
 
 class TestResolveModelDetails:
+    @pytest.mark.parametrize("error", [{"message": "private upstream detail"}, "private upstream detail"])
+    def test_error_with_data_preserves_cached_catalog(
+        self, fake_datus_home: Path, error: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cached = {"openai": [{"id": "gpt-4.1", "context_length": 400000}]}
+        pmc.save_cached_models(cached)
+        path = pmc._cache_file_path()
+        old = time.time() - pmc.FRESH_CACHE_TTL_SEC - 60
+        os.utime(path, (old, old))
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"error": error, **_payload("openai/gpt-4o")})
+
+        with _install_mock_transport(handler), caplog.at_level(logging.DEBUG):
+            catalog = pmc.resolve_provider_models(_local_catalog())
+            snapshot = pmc.resolve_model_details()
+
+        assert len(requests) == 1
+        assert catalog["providers"]["openai"]["models"] == ["gpt-4.1"]
+        assert snapshot == cached
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+        assert "private upstream detail" not in caplog.text
+
+    def test_null_error_allows_catalog_refresh(self, fake_datus_home: Path) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"error": None, **_payload("openai/gpt-4o")})
+
+        with _install_mock_transport(handler):
+            catalog = pmc.resolve_provider_models(_local_catalog())
+
+        assert catalog["providers"]["openai"]["models"] == ["gpt-4o"]
+        cached = pmc.load_cached_models()
+        assert cached is not None and cached["openai"] == ["gpt-4o"]
+
     @pytest.mark.asyncio
     async def test_event_loop_lookup_uses_snapshot_during_refresh(self, fake_datus_home):
         stale = {"glm": [{"id": "glm-5.3", "context_length": 200000}]}

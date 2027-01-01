@@ -306,6 +306,10 @@ def fetch_openrouter_models(
         logger.debug(f"openrouter fetch unexpected error: {e}")
         return None
 
+    if isinstance(payload, dict) and payload.get("error"):
+        # A failed refresh can still carry stale rows. Keep the last good snapshot.
+        logger.debug("openrouter catalog returned an error")
+        return None
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
         logger.debug("openrouter payload missing 'data' list")

@@ -92,6 +92,10 @@ class OpenAIModel(OpenAICompatibleModel):
 
     def _get_api_key(self) -> str:
         """Get OpenAI API key from config or environment."""
+        # A named catalog gateway has already resolved its own credential in AgentConfig.
+        provider = self.model_config.provider_name
+        if provider and provider != "openai" and not (self.model_config.api_key or "").strip():
+            raise ValueError(f"API key required for provider '{provider}'")
         api_key = self.model_config.api_key or os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise ValueError("OpenAI API key must be provided or set as OPENAI_API_KEY environment variable")

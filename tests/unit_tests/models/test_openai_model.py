@@ -114,6 +114,13 @@ class TestOpenAIModel:
         monkeypatch.setenv("OPENAI_API_KEY", "env-key")
         assert self._make(api_key="").api_key == "env-key"
 
+    @pytest.mark.parametrize("key", ["", "   "])
+    def test_named_gateway_does_not_borrow_openai_credentials(self, monkeypatch, chat_http, key):
+        monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+        with pytest.raises(ValueError, match="gateway"):
+            self._make(api_key=key, provider_name="gateway", base_url="https://gateway.example/v1")
+        assert not chat_http.requests
+
     def test_get_api_key_raises_when_missing(self, monkeypatch):
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         with pytest.raises(ValueError, match="OPENAI_API_KEY"):
