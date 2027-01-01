@@ -12,16 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from datus.tools.registry.capabilities import tool_capability
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, DOSI_ONTOLOGY_GROUPS, dosi_tool_ids
 
 GEN_SQL_DEFAULT_TOOLS = ("db_tools.*", "semantic_tools.*", "context_search_tools.*")
 ASK_METRICS_DEFAULT_TOOLS = (
     "context_search_tools.search_metrics",
-    "semantic_tools.list_metrics",
-    "semantic_tools.get_metric",
-    "semantic_tools.get_dataset",
-    "semantic_tools.query_metrics",
-    "semantic_tools.attribute_metrics",
-    "semantic_tools.attribute_dimensions",
+    *dosi_tool_ids(DOSI_METRIC_GROUPS, metrics_only=True),
     "context_search_tools.list_subject_tree",
     "filesystem_tools.read_file",
     "filesystem_tools.glob",
@@ -31,23 +27,7 @@ _DB_READ_TOOLS = tuple(
     f"db_tools.{name}"
     for name in ("list_databases", "list_schemas", "list_tables", "describe_table", "search_table", "execute_sql")
 )
-# Curated even though validate_semantic also declares access=read. A contract
-# alone does not express which operations fit this conversational role.
-_SEMANTIC_READ_TOOLS = tuple(
-    f"semantic_tools.{name}"
-    for name in (
-        "list_metrics",
-        "get_metric",
-        "get_dataset",
-        "query_metrics",
-        "get_query_metrics_result",
-        "attribute_metrics",
-        "attribute_dimensions",
-        "describe_concept",
-        "find_concept_paths",
-        "select_records",
-    )
-)
+_SEMANTIC_READ_TOOLS = tuple(dosi_tool_ids(DOSI_ONTOLOGY_GROUPS))
 _CONTEXT_READ_TOOLS = tuple(
     f"context_search_tools.{name}"
     for name in (
@@ -124,7 +104,7 @@ def resolve_tools(agent_type: str, available: Iterable[str], *, configured: Any 
     return resolved
 
 
-def _provider_tools(agent_type: str) -> list[str]:
+def _provider_tools() -> list[str]:
     # Only providers mounted by these node types; the global validation catalog
     # also contains authoring providers and must not be used for expansion.
     from datus.tools.func_tool.context_search import ContextSearchTools
@@ -138,23 +118,20 @@ def _provider_tools(agent_type: str) -> list[str]:
         "context_search_tools": ContextSearchTools,
         "filesystem_tools": FilesystemFuncTool,
     }
-    candidates = [f"{family}.{name}" for family, provider in providers.items() for name in provider.all_tools_name()]
-    if agent_type in {"analytics_explorer", "analytics_builder"}:
-        candidates.append("semantic_tools.get_query_metrics_result")
-    return candidates
+    return [f"{family}.{name}" for family, provider in providers.items() for name in provider.all_tools_name()]
 
 
 def builtin_tools(agent_type: str) -> list[str]:
     """Return host configuration, retaining legacy wildcard mounting semantics."""
     policy = SUBAGENT_POLICIES[agent_type]
-    resolved = set(resolve_tools(agent_type, _provider_tools(agent_type)))
+    resolved = set(resolve_tools(agent_type, _provider_tools()))
     return [pattern for pattern in policy.tools if any(_matches(tool_id, (pattern,)) for tool_id in resolved)]
 
 
 def tool_reference(agent_type: str) -> dict[str, Any]:
     """Describe the type's supported tools; runtime may lack optional providers."""
     groups: dict[str, dict[str, list[str]]] = {}
-    for tool_id in sorted(resolve_tools(agent_type, _provider_tools(agent_type))):
+    for tool_id in sorted(resolve_tools(agent_type, _provider_tools())):
         family, method = tool_id.split(".", 1)
         groups.setdefault(family, {"tools": []})["tools"].append(method)
     return {"default_tools": builtin_tools(agent_type), "tool_types": groups}

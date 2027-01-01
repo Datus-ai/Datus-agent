@@ -107,7 +107,7 @@ def test_first_entry_loads_and_exposes_the_current_file(project, entry):
     else:
         runtime = DosiRuntime(DosiConfig(semantic_models_path=str(path.parent)))
         assert runtime.initialize() == {}
-        assert [item.name for item in runtime.list_semantic_models()] == ["orders"]
+        assert [item.name for item in runtime.list_metrics_sync()] == ["revenue"]
     document = yaml.safe_load(path.read_text())
     assert document["name"] == "shop"
     assert document["datasets"] == expected["datasets"]
@@ -330,7 +330,7 @@ def test_broken_file_does_not_hide_healthy_catalog_and_remains_repairable(projec
     assert any("missing" in issue["message"] for issue in validated["compile_errors"])
     bad.write_text(MODEL.replace("name: shop", "name: repaired").replace("name: revenue", "name: other_revenue"))
     assert runtime.initialize() == {}
-    assert len(runtime.list_semantic_models()) == 2
+    assert len(runtime.list_metrics_sync()) == 2
 
 
 def test_author_rejects_concurrent_edits(project):

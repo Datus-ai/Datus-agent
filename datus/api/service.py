@@ -27,6 +27,7 @@ from datus.configuration.agent_config_loader import load_agent_config, parse_con
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.node_models import SqlTask
 from datus.storage.task import TaskStore
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import configure_entrypoint_logging, get_logger
 
 from ..utils.json_utils import to_str
@@ -205,6 +206,8 @@ class DatusAPIService:
                                 sql_result=str(query_results_raw) if query_results_raw else "",
                             )
                 except Exception as e:
+                    if isinstance(e, DatusException) and e.code == ErrorCode.NODE_NO_SQL_CONTEXT:
+                        raise
                     logger.warning(f"Could not extract SQL context for task {task_id}: {e}")
                     # Continue without SQL data
 

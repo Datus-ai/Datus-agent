@@ -1,11 +1,12 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
-"""Query the build-generated tool inventory without importing implementations.
+"""Query the tool inventory without importing implementations.
 
 Methods declare their contract beside their implementation. The catalog compiler
 and packaging hook generate capabilities.json; this module has no manual method
-list. Restricted families deny mutations and unknown methods, not declared reads
-or session-local interaction channels.
+list. The Dosi engine declares its own agent tools, which are read from the
+installed engine. Restricted families deny mutations and unknown methods, not
+declared reads or session-local interaction channels.
 """
 
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from datus.tools.registry.contracts import Access as Access
 from datus.tools.registry.contracts import ToolCapability, ToolDefinitionError, validate_tool_id
+from datus.tools.registry.dosi_catalog import dosi_capabilities
 
 DENIED_TOOL_FAMILIES = frozenset(
     {
@@ -46,7 +48,16 @@ def _load_catalog() -> dict[str, ToolCapability]:
     return catalog
 
 
-TOOL_CAPABILITIES = _load_catalog()
+def _load_inventory() -> dict[str, ToolCapability]:
+    """Join the native catalog with the engine's tools, which it must agree with."""
+    inventory = _load_catalog()
+    for tool_id, capability in dosi_capabilities().items():
+        if inventory.setdefault(tool_id, capability) != capability:
+            raise ToolDefinitionError(f"{tool_id} is declared natively and by the Dosi engine with different effects")
+    return inventory
+
+
+TOOL_CAPABILITIES = _load_inventory()
 
 
 def tool_capability(tool_id: str) -> ToolCapability | None:

@@ -421,7 +421,7 @@ class ConfigurableScope:
     def require_tool_scope(self, tool_id: str, arguments: dict[str, Any]) -> None:
         """Check per-turn restrictions before existing tool-level table/policy checks."""
         category, method = tool_id.split(".", 1)
-        selector = arguments.get("semantic_model_file")
+        selector = arguments.get("path")
         if category == "semantic_tools" and isinstance(selector, str) and selector.strip():
             target = Path(selector.strip()).expanduser()
             if target.is_absolute() and not self.allows_file(target):

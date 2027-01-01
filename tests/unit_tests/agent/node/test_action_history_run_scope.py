@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import json
-from collections import OrderedDict
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,13 +16,11 @@ from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
-from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
 from datus.agent.node.retry_policy import NoRetryPolicy
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.cli.execution_state import ExecutionInterrupted
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.chat_agentic_node_models import ChatNodeResult
-from datus.tools.func_tool.semantic_tools import SemanticTools
 from tests.unit_tests.agent.node.test_agentic_node_template import FakeAgenticNode, FakeInput, _StreamModel
 
 
@@ -81,7 +77,7 @@ async def test_shared_manager_stays_linear_over_100_runs(execution_mode):
         emitted = [a async for a in node.execute_stream(manager)]
         result = node.result
 
-        assert result.success
+        assert result.success is True
         assert result.response == f"answer {turn}"
         assert [a["action_id"] for a in result.action_history] == [a.action_id for a in emitted[:-1]]
         assert result.action_history[1]["output"] == _query(turn).output
@@ -305,81 +301,3 @@ async def test_prior_authorization_and_benchmark_consumers_keep_their_data():
     ]
     assert trajectory["usage"] == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
     assert trajectory["execution_stats"]["tool_calls_count"] == 1
-
-
-def _cross_run_metric_selection(node_class, rows):
-    # Use the real cache and its scope validation without initializing a Dosi runtime.
-    semantic = SemanticTools.__new__(SemanticTools)
-    semantic._runtime_db_context_provider = lambda: {"datasource": "orders"}
-    semantic.agent_config = None
-    semantic._query_metrics_result_cache = OrderedDict()
-    semantic._evicted_query_metrics_scopes = OrderedDict()
-    result_id = semantic._cache_query_metrics_result(["order_count"], rows, {"sql": "SELECT 42 AS order_count"})
-    cached = semantic.get_cached_query_metrics_result(result_id)
-    node = node_class.__new__(node_class)
-    node.execution_mode = "workflow"
-    node.require_final_result_selection = True
-    node.semantic_tools = semantic
-    manager = ActionHistoryManager()
-    manager.add_action(
-        _action(
-            "previous-query",
-            role=ActionRole.TOOL,
-            action_type="query_metrics" if node_class is AskMetricsAgenticNode else "select_records",
-            output={
-                "raw_output": {
-                    "success": 1,
-                    "result": f"result_id: {result_id}\nrows: {len(rows)}\n\n{cached['csv']}",
-                }
-            },
-        )
-    )
-    start = manager.checkpoint()
-    manager.add_action(_action("current-user", role=ActionRole.USER, action_type="request"))
-    selection = node.select_final_metric_result(result_id)
-    assert selection.success == 1
-    manager.add_action(
-        _action(
-            "current-selection",
-            role=ActionRole.TOOL,
-            action_type="select_final_metric_result",
-            output={"raw_output": selection.model_dump()},
-        )
-    )
-    ctx = StreamRunContext(FakeInput(), manager, action_start=start, response_content="Use the previous result")
-    node.result = node._build_success_result(ctx)
-    return node, result_id, cached
-
-
-@pytest.mark.parametrize("node_class", [AskMetricsAgenticNode, OntologyAnalystAgenticNode])
-@pytest.mark.parametrize("rows", [[], [[7], [42]]])
-def test_cross_run_metric_selection_captures_cache_without_copying_old_trace(node_class, rows):
-    node, _, cached = _cross_run_metric_selection(node_class, rows)
-    workflow = SimpleNamespace(context=SimpleNamespace(sql_contexts=[]))
-    trace_before = node.result.model_dump_json()
-
-    assert node.update_context(workflow) == {"success": True, "message": "query_metrics result captured"}
-    [captured] = workflow.context.sql_contexts
-    assert captured.sql_return == cached["csv"]
-    assert captured.sql_query == "SELECT 42 AS order_count"
-    assert captured.row_count == len(rows)
-    assert [a["action_id"] for a in node.result.action_history] == ["current-user", "current-selection"]
-    assert node.result.model_dump_json() == trace_before
-
-
-@pytest.mark.parametrize("node_class", [AskMetricsAgenticNode, OntologyAnalystAgenticNode])
-@pytest.mark.parametrize("cache_change", ["evicted", "scope_changed"])
-def test_cross_run_metric_selection_rechecks_cache_validity(node_class, cache_change):
-    node, result_id, cached = _cross_run_metric_selection(node_class, [[42]])
-    if cache_change == "evicted":
-        node.semantic_tools._query_metrics_result_cache.pop(result_id)
-    else:
-        cached["policy_scope"] = "a-different-policy-scope"
-    assert node.semantic_tools.get_cached_query_metrics_result(result_id) is None
-    workflow = SimpleNamespace(context=SimpleNamespace(sql_contexts=[]))
-
-    result = node.update_context(workflow)
-
-    assert result["success"] is False
-    assert result_id in result["message"]
-    assert workflow.context.sql_contexts == []

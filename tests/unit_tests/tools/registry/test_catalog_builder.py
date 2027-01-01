@@ -208,6 +208,28 @@ def test_registration_bypasses_fail_during_build(package, registration):
         collect_contracts(package)
 
 
+ENGINE_REGISTRATION = """
+from datus.tools.registry.contracts import ToolDefinition, registered_function_tool
+def build(tool):
+    definition = ToolDefinition(tool.tool_id, tool.access, tool.direct_call)
+    return registered_function_tool(definition=definition, name=tool.name)
+"""
+
+
+@pytest.mark.parametrize("module", ["tools/registry/dosi_catalog.py", "tools/func_tool/dosi_tools.py"])
+def test_the_engine_modules_take_definitions_from_the_engine(package, module):
+    (package / "tools" / "func_tool").mkdir()
+    source(package, ENGINE_REGISTRATION, module)
+    assert collect_contracts(package) == {"schema_version": 1, "tools": {}}
+
+
+def test_no_other_module_registers_a_definition_the_build_cannot_read(package):
+    (package / "tools" / "func_tool").mkdir()
+    source(package, ENGINE_REGISTRATION, "tools/func_tool/other_tools.py")
+    with pytest.raises(CatalogError, match="Dynamic definitions must be literal|Non-literal dynamic tool definition"):
+        collect_contracts(package)
+
+
 @pytest.mark.parametrize(
     "declaration",
     [

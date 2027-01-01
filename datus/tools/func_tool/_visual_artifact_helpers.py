@@ -430,35 +430,23 @@ def write_query_brief(
         return f"Failed to write query brief: {exc}"
 
 
-def coerce_uses_arg(uses: Any) -> SubjectRefs:
-    """Normalize an LLM-supplied ``uses`` argument into a :class:`SubjectRefs`.
-
-    The tool framework deserializes function args from the LLM as plain
-    JSON-compatible Python, so ``uses`` arrives as either:
-
-    * ``None`` — the LLM omitted the field. Returns an empty
-      :class:`SubjectRefs`.
-    * a :class:`SubjectRefs` instance — already validated upstream
-      (mainly the unit-test path). Passed through unchanged.
-    * a ``dict`` — the canonical wire shape. Validated against the
-      pydantic model so any malformed entry (missing ``path`` /
-      ``name``, wrong types, empty ``path``, unknown bucket key)
-      raises ``ValueError`` immediately. Strict validation is the
-      contract — LLMs that emit the legacy ``["metric:<id>"]`` string
-      form fail loudly here instead of poisoning ``subject_refs.json``
-      downstream.
-
-    Anything else raises ``ValueError`` so ``save_query`` can surface
-    a clear "uses argument invalid" error to the caller.
-    """
+def coerce_uses_arg(uses: Any, *, semantic_tools=None, datasource: str | None = None) -> SubjectRefs:
+    """Validate references and fill metric paths from the executing model."""
     if uses is None:
         return SubjectRefs()
-    if isinstance(uses, SubjectRefs):
-        return uses
-    if not isinstance(uses, dict):
+    if not isinstance(uses, (dict, SubjectRefs)):
         raise ValueError(f"uses must be a JSON object; got {type(uses).__name__}")
     try:
-        return SubjectRefs.model_validate(uses)
+        refs = SubjectRefs.model_validate(uses)
+        if refs.metrics and semantic_tools is not None:
+            refs = refs.model_copy(deep=True)
+            tools = semantic_tools._for_datasource(datasource) if datasource else semantic_tools
+            metadata = tools._metric_metadata([ref.name for ref in refs.metrics])
+            for ref in refs.metrics:
+                if ref.name not in metadata:
+                    raise ValueError("Metric is unavailable or outside the configured metric scope.")
+                ref.path = list(metadata[ref.name].get("subject_path") or [])
+        return refs
     except Exception as exc:
         raise ValueError(f"uses schema validation failed: {exc}") from exc
 

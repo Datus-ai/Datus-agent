@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, Callable, Iterator, List, Optional
 
@@ -1312,6 +1313,25 @@ class FilesystemFuncTool(BaseTool):
         except Exception as e:
             logger.exception(f"Error in grep search for {pattern} in {path}")
             return FuncToolResult(success=0, error=str(e))
+
+
+class SkillFilesystemFuncTool(FilesystemFuncTool):
+    """Reads the files of the skills loaded in this session and the session's own archived output.
+
+    For an agent that has ``read_file`` because a skill sends it to a reference file,
+    and was not granted the project's files.
+    """
+
+    def _classify(self, path: str) -> ResolvedPath:
+        resolved = self.classify_path_policy(path)
+        skills = self.path_allowlist.read if self.path_allowlist else ()
+        roots = (*skills, self._session_data_dir) if self._session_data_dir else skills
+        if any(resolved.resolved.is_relative_to(root) for root in roots):
+            return resolved
+        return replace(resolved, zone=PathZone.HIDDEN)
+
+    def _not_found(self, resolved: ResolvedPath) -> FuncToolResult:
+        return FuncToolResult(success=0, error=f"Not a file of a loaded skill: {resolved.display}")
 
 
 def filesystem_function_tools(

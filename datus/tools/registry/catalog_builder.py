@@ -14,6 +14,10 @@ from pathlib import Path
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
+# The Dosi engine declares its agent tools itself. These two modules take the
+# definitions from the installed engine, which this build cannot run.
+ENGINE_TOOL_MODULES = ("tools.registry.dosi_catalog", "tools.func_tool.dosi_tools")
+
 
 class CatalogError(ValueError):
     """Source definitions cannot produce an unambiguous capability inventory."""
@@ -263,6 +267,7 @@ def collect_contracts(package_root: Path) -> dict:
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             errors.append(f"{path}:{node.lineno}: Non-literal dynamic tool definition: {exc}")
 
+    engine_modules = {f"{package_root.name}.{name}" for name in ENGINE_TOOL_MODULES}
     for module, (path, tree, imports) in modules.items():
         top_level_methods = {id(node) for node in tree.body if isinstance(node, FUNCTIONS)}
         top_level_methods.update(
@@ -337,13 +342,17 @@ def collect_contracts(package_root: Path) -> dict:
             target = _resolve(_symbol(call.func), imports)
             if target == "dataclasses.replace" and any(k.arg == "on_invoke_tool" for k in call.keywords):
                 errors.append(f"{path}:{call.lineno}: Use clone_registered_tool for function-tool wrappers")
-            if target.endswith(".ToolDefinition") and not module.endswith(".registry.contracts"):
+            if (
+                target.endswith(".ToolDefinition")
+                and not module.endswith(".registry.contracts")
+                and module not in engine_modules
+            ):
                 add_literal_definition(call, module)
             if target.endswith(".registered_function_tool"):
                 argument = next((k.value for k in call.keywords if k.arg == "definition"), None)
                 if argument is None:
                     errors.append(f"{path}:{call.lineno}: Dynamic factories must supply definition explicitly")
-                elif not module.endswith(".func_tool.base"):
+                elif not module.endswith(".func_tool.base") and module not in engine_modules:
                     declaration = _resolve(_symbol(argument.func), imports) if isinstance(argument, ast.Call) else ""
                     if not declaration.endswith((".definition_from_callable", ".ToolDefinition")):
                         errors.append(

@@ -20,6 +20,7 @@ execution:
         - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/test_decision_files.py
     - id: datus-storage-rdb
       paths:
         - datus/storage/rdb/

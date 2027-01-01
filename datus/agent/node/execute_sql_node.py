@@ -45,7 +45,7 @@ class ExecuteSQLNode(Node):
         """Update SQL execution results to workflow context."""
         result = self.result
         try:
-            last_record = workflow.context.sql_contexts[-1]
+            last_record = workflow.get_last_sqlcontext()
             last_record.sql_return = result.sql_return
             last_record.row_count = result.row_count
             last_record.sql_error = result.error

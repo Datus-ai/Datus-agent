@@ -27,10 +27,12 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import duckdb
 import httpx
 import pytest
 import pytest_asyncio
 import uvicorn
+import yaml
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.stdio import StdioServerParameters
@@ -38,6 +40,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from sse_starlette.sse import AppStatus
 
 from datus.mcp_server import DatusMCPServer, _standalone_mcp_app, create_dynamic_app, create_server
+from datus.tools.registry.dosi_catalog import DOSI_MCP_GROUPS, dosi_tool_names, dosi_tools
 from datus.utils.loggings import get_logger
 from tests.helpers.mcp_stdio import StdioTestServer
 
@@ -54,6 +57,8 @@ STATIC_EXPECTED_TOOLS = {
     "list_subject_tree",
 }
 DYNAMIC_EXPECTED_TOOLS = {"list_tables", "describe_table", "execute_sql"}
+# The semantic tools are the Dosi engine's: those that answer from metrics, and its check of a model.
+ENGINE_TOOLS = set(dosi_tool_names(DOSI_MCP_GROUPS)) - {"select_records"}
 
 
 # =============================================================================
@@ -353,6 +358,13 @@ class DynamicModeTestBase:
             tool_names = {t.name for t in result.tools}
             for expected in DYNAMIC_EXPECTED_TOOLS:
                 assert expected in tool_names, f"Missing expected tool: {expected}"
+            assert tool_names & set(dosi_tools()) == ENGINE_TOOLS
+            engine = dosi_tools()["query_metrics"]
+            offered = next(tool for tool in result.tools if tool.name == "query_metrics")
+            assert (offered.description, offered.inputSchema) == (engine.description, engine.input_schema)
+            assert {"metrics", "group_by", "where_sql"} <= offered.inputSchema["properties"].keys()
+            schemas = {tool.name: tool.inputSchema for tool in result.tools if tool.name in ENGINE_TOOLS}
+            assert schemas == {name: dosi_tools()[name].input_schema for name in ENGINE_TOOLS}
 
     async def test_describe_table_ssb(self):
         """Verify describe_table on ssb_sqlite returns column info."""
@@ -558,6 +570,53 @@ class TestDynamicModeSSE(DynamicModeTestBase):
 
     def _duckdb_session(self):
         return mcp_sse_session(self.duckdb_url)
+
+
+SHOP_MODEL = """version: 0.3.0.dev0
+name: shop
+datasets:
+  - name: orders
+    source: main.orders
+    fields:
+      - {name: amount, expression: {sql: amount}}
+      - {name: margin, expression: {sql: margin}}
+metrics:
+  - {name: revenue, expression: {sql: SUM(orders.amount)}}
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.nightly
+async def test_dynamic_server_answers_from_the_metrics_of_a_model(tmp_path):
+    """A query calculates with the metrics of the model and reads no other field of its tables."""
+    with duckdb.connect(str(tmp_path / "shop.duckdb")) as connection:
+        connection.execute("CREATE TABLE orders AS SELECT 10 AS amount, 990 AS margin UNION ALL SELECT 7, 1")
+    model = tmp_path / "workspace/subject/semantic_models/shop/shop.yml"
+    model.parent.mkdir(parents=True)
+    model.write_text(SHOP_MODEL)
+    agent = {
+        "home": str(tmp_path / "home"),
+        "project_root": str(tmp_path / "workspace"),
+        "target": "unused",
+        "models": {"unused": {"type": "openai", "model": "unused", "api_key": "unused", "base_url": "http://unused"}},
+        "services": {"datasources": {"shop": {"type": "duckdb", "uri": str(tmp_path / "shop.duckdb")}}},
+    }
+    (tmp_path / "agent.yml").write_text(yaml.safe_dump({"agent": agent}))
+    port = find_free_port()
+    app = create_dynamic_app(config_path=str(tmp_path / "agent.yml"), transport="http")
+    server, task = await start_uvicorn(app, port)
+    try:
+        async with mcp_http_session(f"http://127.0.0.1:{port}/mcp/shop") as session:
+
+            async def query(metric):
+                return parse_tool_result(await session.call_tool("query_metrics", {"metrics": [metric]}))
+
+            assert (await query("AGG(revenue) * 2 AS doubled"))["result"].splitlines()[-1] == "34"
+            refused = await query("SUM(orders.margin) AS margin")
+            assert refused["success"] == 0 and refused["result"] is None
+            assert refused["error"].startswith("error metric_not_allowed\n")
+    finally:
+        await stop_uvicorn(server, task)
 
 
 # =============================================================================

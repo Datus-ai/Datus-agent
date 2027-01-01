@@ -223,3 +223,36 @@ async def test_cancelled_mcp_call_retains_capacity_until_worker_finishes(mode):
     finally:
         release.set()
         executor.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["static", "dynamic"])
+async def test_metric_policy_reads_target_catalog(mode, monkeypatch):
+    from datus.tools.middleware import tool_middleware
+
+    class Tools:
+        def query_metrics(self, datasource: str) -> FuncToolResult:
+            return FuncToolResult(success=1, result=datasource)
+
+        def readable_datasources(self):
+            return ["A", "B"]
+
+        def _for_datasource(self, datasource):
+            return SimpleNamespace(metric_datasets=lambda: {"sales": [datasource]})
+
+        def metric_datasets(self):
+            return {"sales": ["A"]}
+
+    seen = []
+
+    def transformer(name, args, context):
+        seen.append(context["metric_datasets"])
+        return args
+
+    monkeypatch.setattr(
+        tool_middleware, "collect_plugin_tool_transformers", lambda active=None: {"query_metrics": [transformer]}
+    )
+    wrapper = make_wrapper(Tools(), "query_metrics", mode)
+    await wrapper(datasource="B")
+    await wrapper(datasource="blocked")
+    assert seen == [{"sales": ["B"]}, None]

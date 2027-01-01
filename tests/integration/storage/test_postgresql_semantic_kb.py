@@ -195,6 +195,15 @@ def test_postgresql_semantic_kb_reconcile_is_idempotent(postgresql_agent_config)
     assert semantic_rag.list_objects("reconciled orders", kinds=["dataset"])[0]["name"] == "orders"
     assert metric_rag.search_metrics("order_revenue")[0]["name"] == "order_revenue"
 
+    from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_ids
+    from datus.tools.registry.subagent_policy import tool_reference
+
+    reference = tool_reference("ask_metrics")
+    advertised = {f"semantic_tools.{name}" for name in reference["tool_types"]["semantic_tools"]["tools"]}
+    assert advertised == set(dosi_tool_ids(DOSI_METRIC_GROUPS, metrics_only=True))
+    assert {"semantic_tools.list_metrics", "semantic_tools.query_metrics"} <= advertised
+    assert advertised <= set(reference["default_tools"])
+
     project = config.project_name
     datasource = config.current_datasource
     rdb_params = dict(config._backend_config.rdb.params)

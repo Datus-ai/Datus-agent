@@ -9,7 +9,7 @@ This module defines the input and output models for the SemanticAgenticNode,
 providing structured validation for semantic model generation interactions.
 """
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -142,10 +142,6 @@ class SemanticModelingNodeResult(SemanticNodeResult):
         description="An unpublished draft was saved for the same session.",
     )
     plan_path: str | None = Field(default=None, description="Project-relative path of the plan saved in this turn.")
-    business_validation: List[Dict[str, Any]] = Field(
-        default_factory=list,
-        description="Baseline comparisons with query and numerical status; empty means no comparisons were recorded.",
-    )
     status: Optional[Literal["generated", "skipped", "blocked"]] = Field(
         default=None,
         description="Formal modeling outcome, or None for a conversational reply or execution error.",

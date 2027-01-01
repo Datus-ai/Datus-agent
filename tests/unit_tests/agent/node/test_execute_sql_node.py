@@ -110,7 +110,7 @@ class TestExecuteSQLNodeUpdateContext:
         node.result = ExecuteSQLResult(success=True, sql_query="SELECT 1", row_count=5, sql_return="data")
         workflow = MagicMock()
         sql_ctx = SQLContext(sql_query="SELECT 1")
-        workflow.context.sql_contexts = [sql_ctx]
+        workflow.get_last_sqlcontext.return_value = sql_ctx
 
         result = node.update_context(workflow)
         assert result["success"] is True
@@ -121,7 +121,9 @@ class TestExecuteSQLNodeUpdateContext:
         node = make_node(ExecuteSQLInput(sql_query="SELECT 1", database_name="db"))
         node.result = ExecuteSQLResult(success=True, sql_query="SELECT 1", row_count=1, sql_return="data")
         workflow = MagicMock()
-        workflow.context.sql_contexts = []  # will raise IndexError
+        from datus.utils.exceptions import DatusException, ErrorCode
+
+        workflow.get_last_sqlcontext.side_effect = DatusException(ErrorCode.NODE_NO_SQL_CONTEXT)
         result = node.update_context(workflow)
         assert result["success"] is False
 

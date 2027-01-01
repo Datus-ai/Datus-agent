@@ -124,7 +124,17 @@ class TestAutoMemoryLoadAndInherit:
         assert "**Save**" not in inherited_prompt, "Read-only inheritance must NOT render writable Save instructions"
 
     def test_custom_agent_memory_is_workspace_isolated(self, nightly_agent_config, tmp_path):
+        from datus.configuration.agent_names import invalid_agent_names
+        from datus.schemas.agent_models import SubAgentConfig
+        from datus.tools.registry.dosi_catalog import dosi_tool_names, dosi_tools
+        from datus.tools.registry.subagent_policy import builtin_tools
+
         config = _isolated_config(nightly_agent_config, tmp_path)
+        selected = ["semantic_tools.list_metrics", "semantic_tools.query_metrics"]
+        custom = SubAgentConfig(system_prompt=CUSTOM_AGENT, tools=selected)
+        assert custom.tools == ",".join(selected)
+        assert invalid_agent_names(config, {CUSTOM_AGENT: custom}) == []
+        config.agentic_nodes[CUSTOM_AGENT] = {"tools": custom.tools}
         # Seed memory only for the custom agent, not for chat.
         _write_memory(str(tmp_path), CUSTOM_AGENT, f"# Memory\n\n## Domain\n- {CUSTOM_MEMORY_MARKER}\n")
 
@@ -139,6 +149,11 @@ class TestAutoMemoryLoadAndInherit:
         assert has_memory(custom_node.get_node_name()) is True, "custom top-level agent must be memory-enabled"
         # Match turn startup: finalize tool visibility before rendering memory.
         custom_node._prepare_turn_tools()
+        mounted = {tool.name: tool for tool in custom_node.tools}
+        assert mounted.keys() & dosi_tools().keys() == {"list_metrics", "query_metrics"}
+        properties = mounted["query_metrics"].params_json_schema["properties"]
+        assert properties["where_sql"] == dosi_tools()["query_metrics"].input_schema["properties"]["where_sql"]
+        assert "datasource" not in properties
         custom_prompt = custom_node._get_system_prompt()
         assert CUSTOM_MEMORY_MARKER in custom_prompt, "Custom agent must load its own MEMORY.md"
 
@@ -157,7 +172,6 @@ class TestAutoMemoryLoadAndInherit:
         from pathlib import Path
 
         from datus.agent.node.analytics_agentic_node import AnalyticsExplorerAgenticNode
-        from datus.tools.func_tool.semantic_tools import SemanticTools
         from datus.tools.semantic_tools.dosi.engine import datasource_has_ontology
 
         explorer = AnalyticsExplorerAgenticNode(
@@ -167,7 +181,11 @@ class TestAutoMemoryLoadAndInherit:
             agent_config=config,
         )
         explorer._refresh_turn_tools(None)
-        assert not (explorer._visible_tool_names() & set(SemanticTools.ONTOLOGY_TOOL_NAMES))
+        ontology_tools = dosi_tool_names(["ontology"])
+        assert "describe_concept" in ontology_tools
+        assert "semantic_tools.describe_concept" in builtin_tools("analytics_explorer")
+        assert not (explorer._visible_tool_names() & set(ontology_tools))
+        assert "query_metrics" in explorer._visible_tool_names()
         assert explorer.semantic_tools.ontology_enabled is True
         subject = Path(config.project_root) / "subject"
         models_dir = subject / "semantic_models" / config.current_datasource

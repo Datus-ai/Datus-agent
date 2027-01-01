@@ -1,0 +1,31 @@
+version: 0.3.0.dev0
+name: shop
+datasets:
+  - name: orders
+    source: main.orders
+    fields:
+      - {name: customer_id, expression: {sql: customer_id}}
+      - {name: order_day, datatype: Date, dimension: {is_time: true}, expression: {sql: order_day}}
+      - {name: channel, expression: {sql: channel}}
+      - {name: category, expression: {sql: category}}
+      - {name: amount, expression: {sql: amount}}
+    metrics:
+      - name: revenue
+        expression: {sql: SUM(amount)}
+        nonportable_extensions:
+          - vendor_name: DATUS
+            data: {v: "1.17", subject_path: [Sales, Revenue], unit: USD, format: "#,##0.00", owner: Finance}
+  - name: customer_month
+    nonportable_extensions:
+      - vendor_name: DATUS
+        data:
+          v: "1.17"
+          derived:
+            query:
+              metrics: [orders.revenue]
+              group_by: [orders.customer_id, "DATE_TRUNC('month', metric_time) AS month"]
+metrics:
+  - name: category_share
+    expression: {sql: "AGG(orders.revenue) / EXCLUDE(AGG(orders.revenue), orders.category)"}
+  - name: quantity_total
+    expression: {sql: "COUNT(orders.customer_id)"}

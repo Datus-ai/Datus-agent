@@ -348,8 +348,8 @@ class ContextSearchTools:
         datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        Search for business metrics and KPIs by logical name, display_name or natural language.
-        Prefer display_name for users and use logical names in tool calls.
+        Search for business metrics and KPIs by logical name, display label or natural language.
+        Prefer display label for users and use logical names in tool calls.
 
         Args:
             query_text: Natural language description of the metric (e.g., "revenue metrics", "conversion rates")
@@ -486,8 +486,8 @@ class ContextSearchTools:
         top_n: int = 5,
     ) -> FuncToolResult:
         """
-        Search modelled datasets, fields and relationships by description or display_name.
-        Prefer display_name for users and use logical names in tool calls.
+        Search modelled datasets, fields and relationships by description or display label.
+        Prefer display label for users and use logical names in tool calls.
 
         Args:
             query_text: Natural language query describing what you're looking for

@@ -199,7 +199,7 @@ def test_grouped_subject_source_with_no_tables_stays_deny_all(real_agent_config,
             try:
                 denied = tools.execute_sql("SELECT COUNT(*) FROM schools")
                 assert not denied.success and "No tables are selected" in denied.error
-                assert tools.execute_sql("SELECT COUNT(*) FROM schools", datasource="warehouse").success
+                assert tools.execute_sql("SELECT COUNT(*) FROM schools", datasource="warehouse").success == 1
             finally:
                 tools.close()
 
@@ -608,7 +608,7 @@ def test_draft_search_feedback_uses_logical_paths(draft_search, method):
         ("filesystem_tools.read_file", "path"),
         ("filesystem_tools.edit_file", "path"),
         ("semantic_tools.upsert_osi_metrics", "path"),
-        ("semantic_tools.validate_semantic", "semantic_model_file"),
+        ("semantic_tools.validate", "path"),
     ):
         with pytest.raises(DatusException, match="100006"):
             draft.scope.require_tool_scope(tool, {field: str(draft.root / "subject/model.yml")})

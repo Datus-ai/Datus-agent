@@ -2,7 +2,11 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import asyncio
 import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -11,6 +15,7 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.node_type import NodeType
 from datus.schemas.base import BaseInput
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS
 from datus.utils.exceptions import DatusException
 
 CATALOG = {
@@ -52,9 +57,9 @@ def _semantic_tools(runtime):
         "find_concept_paths",
         "select_records",
     )
-    for name in names:
-        setattr(tools, name, Mock(name=name))
-    tools.available_tools.return_value = [_fake_function_tool(getattr(tools, name)) for name in names]
+    tools.selected_tools.return_value = [
+        SimpleNamespace(name=name, description=name, params_json_schema={}) for name in names
+    ]
     return tools
 
 
@@ -98,22 +103,24 @@ def _make_node(
 
 
 class TestSetup:
-    def test_default_tools_and_ontology_enabled_semantic_tools(self, real_agent_config, mock_llm_create):
+    def test_default_tools_read_the_ontology_and_its_detail_rows(self, real_agent_config, mock_llm_create):
         node, factory, _ = _make_node(real_agent_config)
 
         assert node.startup_error is None
         assert [tool.name for tool in node.tools] == [
-            "describe_concept",
-            "find_concept_paths",
-            "select_records",
             "list_metrics",
             "get_metric",
             "query_metrics",
             "attribute_metrics",
             "attribute_dimensions",
+            "describe_concept",
+            "find_concept_paths",
+            "select_records",
             "search_metrics",
+            "read_file",
         ]
-        assert factory.call_args.kwargs["ontology_enabled"] is True
+        assert factory.call_args.kwargs["tool_groups"] == DOSI_ONTOLOGY_GROUPS
+        assert factory.call_args.kwargs["metrics_only"] is False
 
     def test_catalog_is_loaded_into_the_prompt(self, real_agent_config, mock_llm_create):
         node, _, runtime = _make_node(real_agent_config)
@@ -124,7 +131,7 @@ class TestSetup:
         prompt = node._get_system_prompt()
         assert "## Concept Catalog" in prompt
         assert '"FlightAlert"' in prompt
-        assert "describe_concept" in prompt and "find_concept_paths" in prompt and "select_records" in prompt
+        assert re.findall(r'<required_skill name="([^"]+)">', prompt) == ["dosi-query", "dosi-ontology"]
 
     def test_large_catalog_prompts_names_only(self, real_agent_config, mock_llm_create):
         catalog = {"concepts": [{"name": f"C{i}", "identity": ["id"], "root": True} for i in range(5)]}
@@ -260,35 +267,6 @@ class TestPromptAndResult:
                 node._get_system_prompt()
         assert prompt_manager.render_template.call_count == 1
 
-    @staticmethod
-    def _action(action_type, rows, value):
-        # Both tools answer with the result text: a result_id line, a rows line, then CSV.
-        csv_rows = "".join(f"\n{value},P1" for _ in range(rows))
-        return {
-            "action_type": action_type,
-            "status": "success",
-            "input": {"arguments": "{}"},
-            "output": {
-                "raw_output": {
-                    "success": 1,
-                    "result": f"result_id: {action_type}:{value}\nrows: {rows}\n\nalert_id,priority{csv_rows}",
-                }
-            },
-        }
-
-    @pytest.mark.parametrize("last", ["select_records", "query_metrics"])
-    def test_update_context_captures_the_last_result_of_either_tool(self, real_agent_config, mock_llm_create, last):
-        node, _, _ = _make_node(real_agent_config)
-        first = "query_metrics" if last == "select_records" else "select_records"
-        node.result = Mock(action_history=[self._action(first, 5, "A001"), self._action(last, 2, "A007")])
-        workflow = Mock()
-        workflow.context.sql_contexts = []
-
-        assert node.update_context(workflow)["success"] is True
-        [captured] = workflow.context.sql_contexts
-        assert captured.row_count == 2
-        assert captured.sql_return == "alert_id,priority\nA007,P1\nA007,P1"
-
     def test_success_result_uses_ontology_result_class(self, real_agent_config, mock_llm_create):
         from datus.schemas.action_history import ActionHistoryManager
         from datus.schemas.ontology_analyst_agentic_node_models import OntologyAnalystNodeResult
@@ -300,3 +278,82 @@ class TestPromptAndResult:
         result = node._build_success_result(ctx)
         assert isinstance(result, OntologyAnalystNodeResult)
         assert result.response == "answer"
+
+
+@pytest.fixture
+def skilled_reader(real_agent_config, mock_llm_create, tmp_path):
+    """An agent with two skills, one of which holds a link out of its folder, in a project with a private file."""
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    skills = tmp_path / "skills"
+    for name in ("guidance", "other"):
+        (skills / name / "references").mkdir(parents=True)
+        (skills / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Guide\n---\nRead more.md.\n")
+        (skills / name / "references/more.md").write_text(f"more of {name}")
+    private = Path(real_agent_config.project_root) / "private.csv"
+    private.write_text("salary")
+    (skills / "guidance/references/link.md").symlink_to(private)
+    real_agent_config.skills_config = SkillConfig(directories=[str(skills)])
+
+    def build(**tools):
+        config = {"node_class": "ontology_analyst", "skills": "guidance,other", **tools}
+        real_agent_config.agentic_nodes["reader"] = config
+        node = create_interactive_node("reader", real_agent_config, execution_mode="workflow")
+        reader = next(tool for tool in node.tools if tool.name == "read_file")
+
+        def read(path):
+            return asyncio.run(reader.on_invoke_tool(None, json.dumps({"path": str(path)})))
+
+        return node, read
+
+    return build, skills, private
+
+
+@pytest.mark.parametrize("tools", [{}, {"tools": "semantic_tools.*,filesystem_tools.read_file"}])
+def test_read_file_opens_the_files_of_loaded_skills_only(skilled_reader, tools):
+    build, skills, private = skilled_reader
+    node, read = build(**tools)
+    guide = skills / "guidance/references/more.md"
+    assert "loaded skill" in read(guide)["error"]
+    assert node.skill_func_tool.load_skill("guidance").success == 1
+    assert read(guide)["result"] == "more of guidance"
+    for path in (private.name, private, skills / "guidance/references/link.md", skills / "other/references/more.md"):
+        answer = read(path)
+        assert "loaded skill" in answer["error"] and answer["result"] is None, path
+
+
+def test_a_configuration_that_grants_the_file_tools_grants_the_project(skilled_reader):
+    build, _, private = skilled_reader
+    _, read = build(tools="semantic_tools.*,filesystem_tools.*")
+    assert read(private.name)["result"] == "salary"
+
+
+@pytest.mark.asyncio
+async def test_same_session_recovers_when_ontology_appears(real_agent_config, mock_llm_create):
+    import shutil
+
+    from datus.agent.node.node_factory import create_interactive_node
+
+    data = Path(__file__).parents[3] / "data"
+    source = real_agent_config.current_datasource
+    paths = real_agent_config.path_manager
+    model_dir = paths.semantic_model_path(source)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(data / "semantic_models/aviation/aviation.yaml", model_dir)
+    node = create_interactive_node("ontology_analyst", real_agent_config, execution_mode="workflow")
+    with pytest.raises(DatusException, match="no ontology"):
+        await node._before_stream(Mock())
+
+    shutil.copytree(data / "ontology", paths.ontology_dir, dirs_exist_ok=True)
+    for path in paths.ontology_dir.glob("*.mapping.yaml"):
+        path.write_text(path.read_text().replace("semantic_models/aviation/", f"semantic_models/{source}/"))
+    await node._before_stream(Mock())
+    node._refresh_turn_tools(None)
+    assert "FlightAlert" in node.concept_catalog_prompt
+    assert "describe_concept" in {tool.name for tool in node.tools}
+    for path in paths.ontology_dir.glob("*.mapping.yaml"):
+        path.unlink()
+    with pytest.raises(DatusException, match="no ontology"):
+        await node._before_stream(Mock())
+    assert node.concept_catalog == {}

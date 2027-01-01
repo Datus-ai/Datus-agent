@@ -591,7 +591,7 @@ class DashboardArtifactTools(MetricArtifactToolsMixin):
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid SQL source selection: {exc}")
         try:
-            uses_obj = coerce_uses_arg(uses)
+            uses_obj = coerce_uses_arg(uses, semantic_tools=self._semantic_tools, datasource=datasource)
         except ValueError as exc:
             return FuncToolResult(success=0, error=f"uses argument invalid: {exc}")
 

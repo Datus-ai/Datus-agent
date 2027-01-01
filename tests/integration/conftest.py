@@ -428,6 +428,8 @@ def bird_school_semantic_project(tmp_path, monkeypatch):
     from tests.conftest import isolate_bird_sqlite_databases
 
     acceptance_config = Path(os.getenv("DATUS_ACCEPTANCE_CONFIG", str(CONF_DIR / "agent.yml"))).resolve()
+    # The bundled agent.yml declares tests/data/skills relative to the current working directory.
+    shutil.copytree(SKILLS_DIR, tmp_path / "tests/data/skills")
     monkeypatch.chdir(tmp_path)
     config = load_agent_config(
         config=str(acceptance_config),

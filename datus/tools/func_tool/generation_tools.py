@@ -401,8 +401,8 @@ class GenerationTools:
                 return FuncToolResult(
                     success=0,
                     error=(
-                        "validate_semantic must pass for the exact semantic model artifact before publishing. "
-                        "Call validate_semantic with the target semantic_model_name after the final file edit, "
+                        "Host validation must pass for the exact semantic model artifact before publishing. "
+                        "Validate the selected artifact after the final file edit, "
                         "then retry publish_semantic_model."
                     ),
                     result={"semantic_model_files": semantic_model_files},
@@ -518,7 +518,7 @@ class GenerationTools:
                 ):
                     return FuncToolResult(
                         success=0,
-                        error="validate_semantic must pass for the exact bound OSI semantic-model artifact.",
+                        error="Host validation must pass for the exact bound OSI semantic-model artifact.",
                     )
                 if not self.generation_evidence.compiled_validation_passed(
                     abs_bound_metric,
@@ -527,7 +527,7 @@ class GenerationTools:
                     return FuncToolResult(
                         success=0,
                         error=(
-                            "validate_semantic must produce current engine compile evidence "
+                            "Host validation must produce current engine compile evidence "
                             "for every present touched metric before publishing."
                         ),
                     )
@@ -537,8 +537,8 @@ class GenerationTools:
                 return FuncToolResult(
                     success=0,
                     error=(
-                        "validate_semantic must pass before publishing metrics. "
-                        "Call validate_semantic, fix any issues, and retry publish_metrics."
+                        "Host validation must pass before publishing metrics. "
+                        "Fix validation issues and retry publish_metrics."
                     ),
                     result={
                         "metric_file": metric_file,

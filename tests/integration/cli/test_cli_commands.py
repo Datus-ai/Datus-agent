@@ -65,10 +65,30 @@ def test_sandbox_command_status_and_session_toggle(mock_args, capsys):
 
 @pytest.mark.nightly
 @pytest.mark.product_e2e
-def test_chat_command(mock_args, capsys, gen_sql_input: List[Dict[str, Any]]):
+def test_chat_command(mock_args, capsys, gen_sql_input: List[Dict[str, Any]], tmp_path):
     """
     Tests bare chat input for multi-turn conversation and context memory.
     """
+    from datus.configuration import agent_config_loader
+
+    # A stale deny rule must fail startup before an interactive session can use it.
+    agent_file = tmp_path / "agent.yml"
+    reader = {"tools": ["semantic_tools.describe_concept", "semantic_tools.query_metrics"]}
+    config = {"agent": {"agentic_nodes": {"reader": reader}}}
+    with patch.object(agent_config_loader, "CONFIGURATION_MANAGER", None):
+        agent_file.write_text(yaml.safe_dump(config))
+        loaded = agent_config_loader.load_agent_config(config=str(agent_file), reload=True)
+        assert loaded.agentic_nodes["reader"]["tools"] == reader["tools"]
+        reader["permissions"] = {
+            "rules": [{"tool": "semantic_tools", "pattern": "validate_semantic", "permission": "deny"}]
+        }
+        agent_file.write_text(yaml.safe_dump(config))
+        with pytest.raises(
+            agent_config_loader.DatusException,
+            match=r"reader unknown permission rule semantic_tools\.validate_semantic",
+        ):
+            agent_config_loader.load_agent_config(config=str(agent_file), reload=True)
+
     input_data = gen_sql_input[0]["input"]
     sql_task = input_data["sql_task"]
     table_schemas = []

@@ -452,7 +452,6 @@ def test_strict_broad_collection_excludes_unprovisioned_services(tmp_path, group
         "adapters/test_trino.py",
         "tools/test_dosi_hive.py",
         "tools/hs2/test_dosi_contract.py",
-        "tools/test_hana_semantic_verification.py",
         "agent/test_hana_chat_agentic.py",
     ):
         module_path = tmp_path / "tests/integration" / relative_path

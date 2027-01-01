@@ -88,12 +88,16 @@ def _queries(archive: HistoryArchive, directory: Path, requested: set[str]) -> I
                         args[key] = [args[key]]
                 fields = (
                     "metrics",
+                    "group_by",
+                    "where_sql",
+                    "time_range",
+                    "having",
+                    "calendar",
                     "dimensions",
                     "time_start",
                     "time_end",
                     "time_granularity",
                     "where",
-                    "context_filter",
                     "limit",
                     "order_by",
                     "params",

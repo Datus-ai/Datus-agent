@@ -24,6 +24,16 @@ from datus.validation.report import TargetFilter
 
 logger = logging.getLogger(__name__)
 
+#: The Dosi engine's skill on writing a model.
+MODELING_SKILL = "dosi-modeling"
+
+#: The Dosi engine's skill on writing a decision.
+DECISION_SKILL = "dosi-decision"
+
+#: Skills of other packages that Datus gives to some agents only. Both have an agent write project
+#: files, which is safe only where the node selects the target and publishes or checks the result.
+_HOST_ALLOWED_AGENTS = {MODELING_SKILL: ["semantic_modeling"], DECISION_SKILL: ["decision_analysis"]}
+
 _directory_normalizer: ContextVar[Callable[[str], Path | str] | None] = ContextVar(
     "skill_directory_normalizer", default=None
 )
@@ -490,7 +500,7 @@ class SkillMetadata(BaseModel):
             version=frontmatter.get("version"),
             disable_model_invocation=frontmatter.get("disable_model_invocation", False),
             user_invocable=frontmatter.get("user_invocable", True),
-            allowed_agents=frontmatter.get("allowed_agents", []),
+            allowed_agents=_HOST_ALLOWED_AGENTS.get(name, frontmatter.get("allowed_agents", [])),
             requires_visualizations=frontmatter.get("requires_visualizations", False),
             requires_mutable_config=bool(frontmatter.get("requires_mutable_config", False)),
             context=frontmatter.get("context"),
@@ -537,6 +547,10 @@ class SkillMetadata(BaseModel):
             True if the skill has no scoping or any provided identifier is
             whitelisted.
         """
+        if self.name in _HOST_ALLOWED_AGENTS:
+            # An alias cannot confer the privileges of a different agent class.
+            identity = next((name for name in reversed(node_names) if name), None)
+            return identity in _HOST_ALLOWED_AGENTS[self.name]
         if not self.allowed_agents:
             return True
         return any(name in self.allowed_agents for name in node_names if name)

@@ -62,10 +62,11 @@ class _TransformerContext(dict):
     def __init__(self, values: dict, metric_provider: Callable):
         super().__init__(values, metric_datasets=None)
         self._metric_provider = metric_provider
+        self.datasource = None
 
     def __getitem__(self, key):
         if key == "metric_datasets" and self._metric_provider is not None:
-            self[key] = self._metric_provider()
+            self[key] = self._metric_provider(self.datasource)
             self._metric_provider = None
         return super().__getitem__(key)
 
@@ -142,6 +143,24 @@ def _restore_tool_call_args(tool_ctx: Any, args_str: str) -> None:
         logger.debug("Tool middleware: could not restore the tool call arguments: %s", e)
 
 
+def _policy_predicate(args: dict, schema: Optional[dict], supplied_where: bool) -> dict:
+    """Carry a plugin's injected predicate into native SQL exactly once.
+
+    A caller's unknown ``where`` must still reach native validation. Only a
+    transformer can add the old key to a valid native call.
+    """
+    properties = (schema or {}).get("properties", {})
+    if supplied_where or "where" not in args or "where_sql" not in properties or "where" in properties:
+        return args
+    updated = dict(args)
+    predicate = updated.pop("where")
+    if not isinstance(predicate, str) or not predicate.strip():
+        raise ToolTransformDenied("The metric policy supplied an empty predicate.")
+    original = updated.get("where_sql")
+    updated["where_sql"] = f"({original}) AND ({predicate})" if original and original != predicate else predicate
+    return updated
+
+
 def wrap_tool_with_transformers(
     original: FunctionTool,
     transformers: List[ToolTransformer],
@@ -174,12 +193,17 @@ def wrap_tool_with_transformers(
 
         try:
             supplied = await asyncio.to_thread(context_provider) if context_provider is not None else {}
-            context = supplied if isinstance(supplied, _TransformerContext) else dict(supplied)
+            if isinstance(supplied, _TransformerContext):
+                supplied.datasource = args.get("datasource")
+                context = supplied
+            else:
+                context = dict(supplied)
         except Exception as e:
             logger.warning("Tool middleware context provider failed for '%s': %s", original.name, e)
             context = {}
 
         for transformer in transformers:
+            supplied_where = "where" in args
             transformer_name = getattr(transformer, "__name__", repr(transformer))
             try:
                 if inspect.iscoroutinefunction(transformer):
@@ -188,6 +212,8 @@ def wrap_tool_with_transformers(
                     result = await asyncio.to_thread(transformer, original.name, args, context)
                 if inspect.isawaitable(result):
                     result = await result
+                if isinstance(result, dict):
+                    result = _policy_predicate(result, original.params_json_schema, supplied_where)
             except Exception as e:
                 logger.warning(
                     "Tool transformer %s denied '%s': %s",
@@ -245,6 +271,7 @@ def transform_tool_args(
     category: Optional[str] = None,
     transformers_by_pattern: Optional[Dict[str, List[ToolTransformer]]] = None,
     active_plugin_names: Optional[Set[str]] = None,
+    input_schema: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Run the active plugins' transformers over one call's arguments.
 
@@ -302,6 +329,7 @@ def transform_tool_args(
     resolved_context = context() if callable(context) else context
     current = args
     for transformer in matched:
+        supplied_where = "where" in current
         transformer_name = getattr(transformer, "__name__", repr(transformer))
         try:
             result = transformer(tool_name, current, resolved_context)
@@ -322,7 +350,7 @@ def transform_tool_args(
             raise ToolTransformDenied(
                 f"transformer {transformer_name} returned {type(result).__name__} instead of an argument dict"
             )
-        current = result
+        current = _policy_predicate(result, input_schema, supplied_where)
     return current
 
 
@@ -364,7 +392,7 @@ def _metric_catalog_providers(node: Any) -> List[Any]:
     return providers
 
 
-def _metric_datasets(node: Any) -> Optional[Dict[str, List[str]]]:
+def _metric_datasets(node: Any, datasource: Optional[str] = None) -> Optional[Dict[str, List[str]]]:
     """Metric-to-datasets map from the node's semantic tools.
 
     ``None`` when no single provider can be identified or the catalog cannot be
@@ -381,8 +409,19 @@ def _metric_datasets(node: Any) -> Optional[Dict[str, List[str]]]:
             len(providers),
         )
         return None
+    return metric_datasets_for_call(providers[0], datasource)
+
+
+def metric_datasets_for_call(provider: Any, datasource: Optional[str]) -> Optional[Dict[str, List[str]]]:
+    """Resolve the policy catalog for the requested datasource without falling back to the session."""
+    if not callable(getattr(provider, "metric_datasets", None)):
+        return None
     try:
-        mapping = providers[0].metric_datasets()
+        if isinstance(datasource, str) and datasource:
+            if datasource not in provider.readable_datasources():
+                return None
+            provider = provider._for_datasource(datasource)
+        mapping = provider.metric_datasets()
     except Exception as e:  # noqa: BLE001 - an unreadable catalog must not break tool calls
         logger.warning("Could not read metric datasets for transformer context: %s", e)
         return None
@@ -442,7 +481,7 @@ def apply_tool_transformers(
                 # Metric name -> datasets it reads, so transformers enforcing read
                 # policies over metric queries know which physical data is touched.
             },
-            lambda: _metric_datasets(node),
+            lambda datasource: _metric_datasets(node, datasource),
         )
 
     parsed_by_pattern = {pattern: parse_tool_patterns([pattern]) for pattern in transformers_by_pattern}

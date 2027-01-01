@@ -53,8 +53,6 @@ def _message_with_context(exc: Any) -> str:
     candidates = list(getattr(exc, "candidates", ()) or ())
     if candidates:
         parts.append(f"candidates: {', '.join(candidates)}")
-    # ``where_needs_context``: the condition to move to context_filter; the
-    # hint names the parts of the query that read it.
     condition = getattr(exc, "condition", None)
     if condition:
         parts.append(f"condition: {condition}")

@@ -33,6 +33,7 @@ from datus.tools.func_tool.database import TableCoordinate
 from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS
 from datus.tools.registry.subagent_policy import GEN_SQL_DEFAULT_TOOLS
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -59,6 +60,8 @@ class GenSQLAgenticNode(AgenticNode):
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = True
 
+    #: The skills of the installed database adapters, and the Dosi engine's on metrics.
+    DEFAULT_SKILLS = "db-*-sql, dosi-query, dosi-attribution"
     result_class = GenSQLNodeResult
 
     def __init__(
@@ -265,11 +268,14 @@ class GenSQLAgenticNode(AgenticNode):
             self._setup_ask_user_tool()
         self._rebuild_tools(initialize=True)
 
+    def _tool_patterns(self) -> list[str]:
+        tools = self.node_config.get("tools") or self.DEFAULT_TOOLS
+        return [pattern.strip() for pattern in tools.split(",") if pattern.strip()]
+
     def _rebuild_tools(self, *, initialize: bool = False) -> None:
         """Apply the same tool patterns at setup and after a database switch."""
         self.tools = []
-        tools_str = self.node_config.get("tools") or self.DEFAULT_TOOLS
-        patterns = [pattern.strip() for pattern in tools_str.split(",") if pattern.strip()]
+        patterns = self._tool_patterns()
         if not any(pattern.partition(".")[0] == "filesystem_tools" for pattern in patterns):
             patterns.append("filesystem_tools.*")
 
@@ -299,7 +305,11 @@ class GenSQLAgenticNode(AgenticNode):
             agent_config=self.agent_config,
             sub_agent_name=self.get_node_name(),
             runtime_db_context_provider=self._semantic_runtime_db_context,
+            tool_groups=(*DOSI_METRIC_GROUPS, "compile"),
         )
+
+    def _project_tools(self) -> list:
+        return self.semantic_tools.selected_tools(self._tool_patterns()) if self.semantic_tools else []
 
     def _setup_reference_template_tools(self):
         # Reference-only configurations use a DB tool internally without
@@ -341,7 +351,9 @@ class GenSQLAgenticNode(AgenticNode):
             if tool_instance is None:
                 return
 
-            if method_name in ("", "*"):
+            if group == "semantic_tools":
+                self._mount_project_tools()
+            elif method_name in ("", "*"):
                 self._mount_missing_tools(tool_instance.available_tools())
             else:
                 self._setup_specific_tool_method(group, method_name)

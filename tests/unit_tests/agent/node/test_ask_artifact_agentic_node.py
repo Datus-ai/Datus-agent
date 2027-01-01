@@ -40,6 +40,7 @@ import pytest
 
 from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
 from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.tools.func_tool.memory_filesystem_tools import MemoryFilesystemFuncTool
 from datus.utils.exceptions import DatusException
 
@@ -2125,6 +2126,16 @@ class TestToolsWhitelist:
         assert "read_query" not in names
         assert "query_metrics" in names
 
+    @pytest.mark.parametrize("scope", [None, {"metrics": "Sales.revenue"}], ids=["open", "metrics"])
+    def test_rows_are_not_for_an_agent_granted_metrics(self, real_agent_config, scope):
+        tools = "semantic_tools.query_metrics,semantic_tools.select_records"
+        node = _make_ask_report_with_tools(real_agent_config, tools)
+        assert {"query_metrics", "select_records"} <= _tool_names(node)
+        real_agent_config.agentic_nodes[node.get_node_name()]["scoped_context"] = scope
+        node._rebuild_tools()
+        assert ("select_records" in _tool_names(node)) is (scope is None)
+        assert "query_metrics" in _tool_names(node)
+
     def test_semantic_build_failure_degrades_gracefully(self, real_agent_config, monkeypatch):
         """If building the whitelisted semantic group raises (e.g. a broken
         adapter import), node init must not crash: the db prune still holds
@@ -2468,6 +2479,9 @@ async def test_skill_setup_uses_ask_node_identity(real_agent_config, mock_llm_cr
         assert [tool.name for tool in node.tools] == ["load_skill"]
     assert node.permission_manager.check_permission("skills", "business", name) == "allow"
     assert node.permission_manager.check_permission("skills", "business", "chat") == "deny"
+    prompt = node._get_system_prompt()
+    assert prompt.count(SKILL_CONTRACT) == 1
+    assert prompt.index(SKILL_CONTRACT) > prompt.index("</available_skills>")
     context = ToolContext(
         context=None,
         usage=Usage(),

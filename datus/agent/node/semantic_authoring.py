@@ -1074,73 +1074,24 @@ async def semantic_authoring_guard(agent_config: Any = None, *, datasources: Ite
 def required_authoring_skills(agent_config: Any, node_name: str) -> str:
     """Return the host-injected Dosi authoring skill for semantic modeling."""
     del agent_config
-    return "dosi-semantic-authoring" if node_name == "semantic_modeling" else ""
+    return "dosi-modeling" if node_name == "semantic_modeling" else ""
 
 
-def prepare_authoring_references(cache_dir: Path) -> Path:
-    """Materialize runtime-owned references without writing to the installed package."""
-    from datus.storage.semantic_model.artifact_file import atomic_write_text
-    from datus.tools.semantic_tools.dosi.authoring_spec import authoring_reference_documents
-
-    documents = authoring_reference_documents()
-    digest = hashlib.sha256(json.dumps(documents, sort_keys=True).encode("utf-8")).hexdigest()
-    reference_dir = (cache_dir / digest).resolve()
-    for filename, content in documents.items():
-        path = reference_dir / filename
-        if not path.exists() or path.read_text(encoding="utf-8") != content:
-            atomic_write_text(path, content)
-    return reference_dir
-
-
-def render_required_authoring_skill(
-    skill_name: str,
-    content: str,
-    *,
-    include_osi_core: bool = False,
-    reference_dir: Optional[Path] = None,
-) -> str:
-    """Append compact core shapes and a complete active capability directory."""
-    if skill_name != "dosi-semantic-authoring":
+def render_required_authoring_skill(skill_name: str, content: str) -> str:
+    """Resolve the extension version in the bundled skill."""
+    if skill_name != "dosi-modeling":
         return content
-
-    from datus.tools.semantic_tools.dosi.authoring_spec import (
-        authoring_overview_text,
-        compact_authoring_spec_text,
-    )
     from datus.tools.semantic_tools.dosi.engine import datus_extension_version
 
-    rendered_skill = content.replace(_DATUS_EXTENSION_VERSION_TOKEN, datus_extension_version())
-    extension_spec = authoring_overview_text()
-    sections = [rendered_skill]
-    if reference_dir is not None:
-        sections.append(
-            f"## Authoring reference directory\n\n`{reference_dir}`\n\n"
-            "Use read_file with this absolute directory plus the directory entry's reference filename. "
-            "Full references: osi-core.yaml and datus.yaml. Read linked related_references when using combined capabilities."
-        )
-    if include_osi_core:
-        core_spec = compact_authoring_spec_text("<osi_dialect>")
-        sections.append(f"## OSI Core reference shapes\n\n```yaml\n{core_spec.rstrip()}\n```")
-    sections.append(f"## Active DATUS capability directory\n\n```yaml\n{extension_spec.rstrip()}\n```")
-    return "\n\n".join(sections)
+    return content.replace(_DATUS_EXTENSION_VERSION_TOKEN, datus_extension_version())
 
 
 def authoring_prompt_snapshot_meta(agent_config: Any, node_name: str) -> Dict[str, str]:
     """Return runtime authoring values that identify a cached system prompt."""
     skills = {skill.strip() for skill in required_authoring_skills(agent_config, node_name).split(",") if skill.strip()}
-    if "dosi-semantic-authoring" not in skills:
+    if "dosi-modeling" not in skills:
         return {}
 
-    from datus.tools.semantic_tools.dosi import authoring_spec
     from datus.tools.semantic_tools.dosi.engine import datus_extension_version
 
-    contract_digest = authoring_spec.datus_extension_authoring_spec_digest()
-
-    core_spec = authoring_spec.authoring_spec_text("<osi_dialect>")
-    core_spec_digest = f"sha256:{hashlib.sha256(core_spec.encode('utf-8')).hexdigest()}"
-
-    return {
-        "datus_extension_version": datus_extension_version(),
-        "datus_authoring_contract_digest": contract_digest,
-        "osi_core_authoring_spec_digest": core_spec_digest,
-    }
+    return {"datus_extension_version": datus_extension_version()}

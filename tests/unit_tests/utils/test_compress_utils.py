@@ -571,7 +571,6 @@ class TestDataCompressorCompress:
     def test_a_typical_result_keeps_every_column(self, name):
         """Preview budgets are in estimated tokens, which run higher than real ones on numbers."""
         from datus.tools.func_tool.database import SQL_PREVIEW_ROW_THRESHOLD, SQL_PREVIEW_TOKEN_THRESHOLD
-        from datus.tools.func_tool.semantic_tools import METRIC_RESULT_TOKEN_BUDGET
 
         def order(i):
             return {
@@ -602,7 +601,7 @@ class TestDataCompressorCompress:
                 [order(i) for i in range(36)],
                 {"row_threshold": SQL_PREVIEW_ROW_THRESHOLD, "token_threshold": SQL_PREVIEW_TOKEN_THRESHOLD},
             ),
-            "metrics": (DataCompressor(METRIC_RESULT_TOKEN_BUDGET), [metric_row(i) for i in range(20)], {}),
+            "metrics": (DataCompressor(token_threshold=14_000), [metric_row(i) for i in range(20)], {}),
         }[name]
         assert compressor.compress(rows, **options)["removed_columns"] == []
 

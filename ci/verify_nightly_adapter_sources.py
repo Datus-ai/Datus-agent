@@ -152,7 +152,7 @@ def verify_dosi_runtime_imports() -> list[str]:
     except Exception as exc:  # noqa: BLE001 - report the actual nightly import failure.
         errors.append(f"dosi-engine import failed: {exc}")
     else:
-        for name in ("Engine", "validate", "render_datus_authoring_spec"):
+        for name in ("Engine", "validate", "Workspace", "ToolContext"):
             if not hasattr(native, name):
                 errors.append(f"dosi-engine is missing {name}")
 

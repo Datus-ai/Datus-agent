@@ -20,8 +20,8 @@ Use only metric discovery tools available in the current node. If the main agent
 has discovery, build a preliminary mapping. Otherwise, when missing-metric
 creation is selected, use `semantic_modeling` to inspect/reuse and author only
 missing definitions. When definitions are authored, use structured validation/
-reconciliation evidence returned by the owning `task` host when available,
-including `business_validation` carried by `SubAgentTaskTool._convert_to_func_result`.
+reconciliation evidence returned by the owning `task` host when available. Its
+summary says which metrics were compared with a reference and which were not.
 On the current host, a successful task envelope with `status="generated"` and
 its exact `semantic_models` files is also host-validated evidence: the node must
 finish semantic/compile validation and KB reconciliation before returning it.

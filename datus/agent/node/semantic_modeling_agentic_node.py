@@ -164,7 +164,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     defer_model_output = True
     NODE_NAME = "semantic_modeling"
-    INCLUDE_OSI_CORE_SPEC = True
     result_class = SemanticModelingNodeResult
 
     def __init__(
@@ -192,7 +191,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     def setup_tools(self):
         """Compose shared authoring capabilities and the node's interactive channel."""
-        from datus.agent.semantic_authoring_session import SemanticAuthoringSession
+        from datus.agent.semantic_authoring_session import _READ_TOOLS, SemanticAuthoringSession
 
         self.authoring_session = SemanticAuthoringSession(
             self.agent_config,
@@ -219,13 +218,16 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             "semantic_model_workspace",
             "semantic_model_editing_tools",
             "semantic_plan_file_tool",
-            "semantic_verification_tools",
         ):
             setattr(self, name, getattr(self.authoring_session, name))
         self.tools = self.authoring_session.available_tools()
+        self._project_tool_faces = {tool.name: self._tool_face(tool) for tool in self.tools if tool.name in _READ_TOOLS}
         if self.execution_mode == "interactive":
             self._setup_ask_user_tool()
         logger.info("Setup %s tools for %s: %s", len(self.tools), self.NODE_NAME, [tool.name for tool in self.tools])
+
+    def _project_tools(self):
+        return [self.authoring_session.mount_read_boundary(tool) for tool in self.semantic_tools.available_tools()]
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         if self.osi_target_state.artifact_snapshot_path and not self.authoring_session._reconciled_sha256:
@@ -570,9 +572,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             status=status,
             blocker_code=payload.get("blocker_code"),
             skip_reason=payload.get("skip_reason"),
-            business_validation=[]
-            if self.osi_target_state.artifact_deleted
-            else self.generation_evidence.business_verification_summary(self.osi_target_state.selected_path or ""),
         )
 
     def _target_was_mutated(self) -> bool:

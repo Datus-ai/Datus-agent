@@ -2,8 +2,6 @@
 
 import ast
 import asyncio
-import csv
-import io
 import json
 import sqlite3
 
@@ -12,7 +10,6 @@ import pytest
 from datus.tools.func_tool.fs_path_policy import PathZone
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import answer, tool_call
 from tests.integration.agent.test_semantic_modeling_agentic import (
     _revenue_metric,
@@ -55,9 +52,7 @@ async def test_http_semantic_generation_finishes_and_releases_session(
             {"path": target, "datasets_json": json.dumps([dataset]), "create_model_name": "a09_revenue"},
             "a09_dataset",
         ),
-        tool_call(
-            "validate_semantic", {"scope": "semantic_model", "semantic_model_name": "a09_revenue"}, "a09_validate"
-        ),
+        tool_call("validate", {}, "a09_validate"),
         tool_call(
             "upsert_osi_metrics", {"path": target, "metrics_json": json.dumps([_revenue_metric()])}, "a09_metric"
         ),
@@ -98,29 +93,33 @@ async def test_http_semantic_generation_finishes_and_releases_session(
 
     # These are the actual tool results fed back through the SDK to the model,
     # rather than a success phrase in the scripted final answer.
+    def parse_reply(content):
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            return ast.literal_eval(content)
+
     replies = [
-        ast.literal_eval(message["content"])
+        parse_reply(message["content"])
         for message in model_server.requests[offset:][-1]["messages"]
         if message["role"] == "tool"
     ]
     dataset_reply, validation_reply, metric_reply, delivery_reply = replies
     assert validation_reply["success"] == 1, validation_reply
-    assert validation_reply["result"]["semantic_model_file"] == target
+    assert validation_reply["result"] == "valid"
     assert dataset_reply["success"] == metric_reply["success"] == delivery_reply["success"] == 1, replies
     assert dataset_reply["result"]["semantic_model_file"] == metric_reply["result"]["semantic_model_file"] == target
     assert delivery_reply["result"]["status"] == "generated"
-    semantic_tools = SemanticTools(config)
-    catalog = semantic_tools.list_metrics(limit=20, offset=0)
+    engine_tools = SemanticTools(config).engine_tools()
+    catalog = engine_tools.call("list_metrics", {})
     assert catalog.success == 1, catalog.error
     assert "revenue" in catalog.result
-    queried = semantic_tools.query_metrics(metrics=["revenue"])
+    queried = engine_tools.call("query_metrics", {"metrics": ["revenue"]})
     assert queried.success == 1, queried.error
-    cached = semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
     with sqlite3.connect(resource_project.root / "default" / "sales.sqlite") as database:
         expected = database.execute("SELECT SUM(amount) FROM orders").fetchone()[0]
     assert expected == 350
-    assert len(rows) == 1 and float(rows[0]["revenue"]) == expected
+    assert queried.result.startswith("rows: 1\n") and float(queried.result.splitlines()[-1]) == expected
 
     # A new request on the same session proves authoring released its run lock.
     model_server.enqueue(answer("A09 session can continue after metric generation."))
@@ -133,7 +132,7 @@ async def test_http_semantic_generation_finishes_and_releases_session(
     )
     followup_events = parse_sse_body(followup.text)
     assert find_event(followup_events, "error") is None, followup.text
-    assert find_event(followup_events, "end") is not None, followup.text
+    assert [e["event"] for e in followup_events].count("end") == 1, followup.text
     next_task = manager.get_task(sid)
     await asyncio.wait_for(next_task.asyncio_task, 10)
     assert next_task is not task

@@ -2,7 +2,7 @@
 
 import pytest
 
-from datus.tools.registry.capabilities import TOOL_CAPABILITIES, tool_capability
+from datus.tools.registry.capabilities import tool_capability
 
 
 @pytest.mark.acceptance
@@ -43,15 +43,6 @@ def test_every_mcp_tool_declares_a_capability():
         if tool_capability(f"{cfg.tool_class.permission_category}.{name}") is None
     ]
     assert not missing, f"Declare capabilities for new MCP tools: {sorted(missing)}"
-
-
-def test_companions_have_existing_owners_and_no_cycles():
-    """Ensure paging companions share access with an existing, non-companion owner."""
-    companions = [(tool_id, capability) for tool_id, capability in TOOL_CAPABILITIES.items() if capability.companion_of]
-    assert companions, "Exercise at least one real paging contract"
-    owners = [(tool_id, capability, TOOL_CAPABILITIES[capability.companion_of]) for tool_id, capability in companions]
-    assert all(owner.companion_of is None for _, _, owner in owners)
-    assert all(owner.access == capability.access for _, capability, owner in owners)
 
 
 def test_unknown_tools_are_not_inferred_from_their_names():

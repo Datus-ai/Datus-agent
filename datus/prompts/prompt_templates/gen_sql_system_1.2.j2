@@ -71,6 +71,7 @@ Use context search when the request involves metrics, rates, business definition
 {% if can_list_metrics or can_query_metrics %}
 ## Semantic Metric Path
 For KPI, metric, rate, percentage, trend, or dimensional aggregation requests:
+{% include "_metric_skills.j2" %}
 {% if can_list_metrics %}
 1. Call `list_metrics` first to identify standard metrics that match the user's intent.
 {% endif %}
@@ -78,11 +79,9 @@ For KPI, metric, rate, percentage, trend, or dimensional aggregation requests:
 {% if can_query_metrics %}
 3. If a suitable metric exists, use `query_metrics` instead of writing ad-hoc SQL.
    - Use exact metric names from `list_metrics` or provided context.
-   - Use `dimensions` from available metric dimensions or the user request.
-   - Use `time_start` and `time_end` for date ranges.
-   - Use `time_granularity` for day/week/month/quarter/year grouping.
-   - Use `where` for filters.
-4. An executed `query_metrics` result does not include its SQL. Once the query is settled, run it once with `dry_run=true` and put the SQL it returns, unchanged, in the final `sql` field. If no SQL comes back, do not invent SQL; explain this in `output`.
+{% if "compile_metrics" in tools %}
+4. An executed `query_metrics` result does not include its SQL. Once the query is settled, call `compile_metrics` with the same arguments and put the SQL it returns, unchanged, in the final `sql` field. If no SQL comes back, do not invent SQL; explain this in `output`.
+{% endif %}
 {% endif %}
 5. If no suitable metric exists, continue with ad-hoc SQL generation.
 {% endif %}

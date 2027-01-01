@@ -105,12 +105,13 @@ def mock_llm_model():
 
 
 @pytest.fixture
-def mock_agent_config():
+def mock_agent_config(skill_config):
     """Create a mock AgentConfig for testing."""
     config = Mock(spec=AgentConfig)
+    config.active_plugins = {}
     config.agentic_nodes = {}
     config.permissions_config = None
-    config.skills_config = None
+    config.skills_config = skill_config
     config.prompt_version = None
     config.project_root = "."
     config.current_db_configs.return_value = {}
@@ -347,8 +348,9 @@ class TestFinalizeSystemPrompt:
         contain an explicit ``<available_skills>`` block stating that none are
         available — prevents the LLM from hallucinating skill names (e.g. from
         subagent types listed in the ``task()`` tool schema)."""
-        # Configure node with pattern that matches no skills
-        mock_agent_config.agentic_nodes = {"test_node": {"skills": "nonexistent-*"}}
+        # A discovered skill can be unavailable to this agent.
+        mock_agent_config.agentic_nodes = {"test_node": {"skills": "sql-*"}}
+        monkeypatch.setattr(skill_manager, "get_available_skills", lambda *args, **kwargs: [])
 
         node = MinimalAgenticNode(
             node_id="test3",
@@ -1078,7 +1080,6 @@ class TestSkillAllowedAgentsConsistency:
         [
             ("gen_job", ["gen-table", "table-validation", "data-migration"]),
             ("gen_table", ["gen-table", "table-validation"]),
-            ("semantic_modeling", ["dosi-semantic-authoring"]),
             ("gen_skill", ["create-skill"]),
         ],
     )

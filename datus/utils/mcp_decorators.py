@@ -46,10 +46,12 @@ Class-level decorator usage:
             ...
 """
 
+import asyncio
 import inspect
 from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
+from types import MethodType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from datus.observability.mcp import mcp_request, mcp_step, record_result
@@ -70,6 +72,10 @@ class MCPToolConfig:
     """MCP tool configuration metadata (for method-level decorator)."""
 
     availability_check: Optional[str] = None  # Attribute name like "has_schema"
+    # The parameters of a tool that declares them itself. It is listed with them as they are,
+    # and gets the arguments as the client sent them.
+    input_schema: Optional[Dict[str, Any]] = None
+    cancellation_factory: Optional[Callable[[], Any]] = None
 
 
 @dataclass
@@ -117,7 +123,8 @@ def mcp_tool(availability_check: Optional[str] = None):
 
 def get_mcp_tools(cls: type) -> List[Tuple[str, Callable, MCPToolConfig]]:
     """
-    Get all methods with @mcp_tool decorator from a class.
+    Get all methods with @mcp_tool decorator from a class, and the tools the class lists
+    in ``declared_mcp_tools`` because they are no methods of its own.
 
     Args:
         cls: The class to inspect
@@ -132,10 +139,42 @@ def get_mcp_tools(cls: type) -> List[Tuple[str, Callable, MCPToolConfig]]:
             if name not in (definition.name, *definition.aliases):
                 raise ToolDefinitionError(f"MCP alias {name!r} is not declared by {definition.tool_id}")
             tools.append((name, method, method._mcp_config))
+    declared = getattr(cls, "declared_mcp_tools", None)
+    if declared is not None:
+        tools.extend(declared())
     return tools
 
 
-def _apply_plugin_transformers(instance: Any, method_name: str, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+def _bound(instance: Any, name: str, method: Callable, config: MCPToolConfig) -> Callable:
+    return getattr(instance, name) if config.input_schema is None else MethodType(method, instance)
+
+
+def _add_tool(mcp: Any, wrapper: Callable, config: MCPToolConfig) -> None:
+    """Register ``wrapper``, with the parameters the tool declares or those of its signature."""
+    if config.input_schema is None:
+        mcp.tool()(wrapper)
+        return
+    # Agents without an MCP server import this module too.
+    from mcp.server.fastmcp.tools import Tool
+    from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase, FuncMetadata
+
+    class AnyArguments(ArgModelBase, extra="allow"):
+        def model_dump_one_level(self) -> Dict[str, Any]:
+            return dict(self.model_extra or {})
+
+    mcp._tool_manager._tools[wrapper.__name__] = Tool(
+        fn=wrapper,
+        name=wrapper.__name__,
+        description=wrapper.__doc__,
+        parameters=config.input_schema,
+        fn_metadata=FuncMetadata(arg_model=AnyArguments),
+        is_async=True,
+    )
+
+
+def _apply_plugin_transformers(
+    instance: Any, method_name: str, kwargs: Dict[str, Any], input_schema: Optional[dict]
+) -> Dict[str, Any]:
     """Run the active plugins' tool transformers over one MCP call's arguments.
 
     The agent's tool loop wraps every node tool with these
@@ -149,6 +188,7 @@ def _apply_plugin_transformers(instance: Any, method_name: str, kwargs: Dict[str
         ToolTransformDenied: a transformer refused the call.
     """
     from datus.tools.middleware import transform_tool_args
+    from datus.tools.middleware.tool_middleware import metric_datasets_for_call
 
     agent_config = getattr(instance, "agent_config", None)
 
@@ -156,25 +196,19 @@ def _apply_plugin_transformers(instance: Any, method_name: str, kwargs: Dict[str
         # Built only once a transformer matches: reading the metric catalogue
         # costs an adapter round trip.
         policy_context = getattr(agent_config, "policy_context", None)
-        metric_datasets = None
-        reader = getattr(instance, "metric_datasets", None)
-        if callable(reader):
-            try:
-                metric_datasets = reader()
-            except Exception:  # noqa: BLE001 - None makes metric transformers deny, as on the node path
-                metric_datasets = None
         return {
             "node_name": getattr(instance, "sub_agent_name", None) or "",
             "policy_context": dict(policy_context) if isinstance(policy_context, dict) else {},
             "project_root": getattr(agent_config, "project_root", None),
             "agent_config": agent_config,
-            "metric_datasets": metric_datasets,
+            "metric_datasets": metric_datasets_for_call(instance, kwargs.get("datasource")),
         }
 
     return transform_tool_args(
         method_name,
         kwargs,
         context=context,
+        input_schema=input_schema,
         category=getattr(instance, "permission_category", None),
         active_plugin_names=(
             agent_config.active_plugin_names() if hasattr(agent_config, "active_plugin_names") else None
@@ -189,14 +223,19 @@ class _AsyncToolCall:
 
 
 def _call_with_plugin_transformers(
-    instance: Any, method: Callable, method_name: str, kwargs: Dict[str, Any], format_result: Callable
+    instance: Any,
+    method: Callable,
+    method_name: str,
+    kwargs: Dict[str, Any],
+    format_result: Callable,
+    input_schema: Optional[dict],
 ) -> Any:
     """Call ``method`` with the arguments the active plugins' transformers leave."""
     from datus.tools.middleware import ToolTransformDenied
 
     try:
         with mcp_step("mcp.transform_arguments"):
-            kwargs = _apply_plugin_transformers(instance, method_name, kwargs)
+            kwargs = _apply_plugin_transformers(instance, method_name, kwargs, input_schema)
     except ToolTransformDenied as exc:
         return format_result(FuncToolResult(success=0, error=f"Denied by policy: {exc}"))
     if inspect.iscoroutinefunction(method):
@@ -217,9 +256,14 @@ async def _run_mcp_call(
     method_name: str,
     context: Any = None,
     resource: Any = None,
+    cancellation_factory: Optional[Callable[[], Any]] = None,
 ) -> Any:
     run = executor.run if resource is None else partial(executor.run_with_resource, resource)
     with mcp_request(method_name, context) as request_span:
+        # The bounded executor retains a disconnected caller's worker. Signal that
+        # specific operation without freeing its connection before it returns.
+        cancellation = cancellation_factory() if cancellation_factory else None
+        invoke = partial(invoke, cancellation)
         dispatched = invoke
         if request_span is not None and request_span.is_recording():
             submitted = perf_counter()
@@ -247,6 +291,10 @@ async def _run_mcp_call(
                 result = await run(format_result, result)
             record_result(request_span, result)
             return result
+        except asyncio.CancelledError:
+            if cancellation is not None:
+                cancellation.cancel()
+            raise
         finally:
             if resource is not None:
                 resource.release()
@@ -284,7 +332,7 @@ def create_dynamic_tool_wrapper(
     params = [p for name, p in sig.parameters.items() if name != "self"]
     new_sig = sig.replace(parameters=params)
 
-    def invoke(**kwargs) -> Any:
+    def invoke(cancellation, /, **kwargs) -> Any:
         ctx = context_getter()
 
         # Check tool availability
@@ -298,14 +346,22 @@ def create_dynamic_tool_wrapper(
             return {"success": 0, "error": "Feature not available", "result": None}
 
         # Call the actual method
+        bound = _bound(instance, method_name, method, config)
         return _call_with_plugin_transformers(
-            instance, getattr(instance, method_name), method_name, kwargs, format_result
+            instance,
+            partial(bound, cancellation) if cancellation is not None else bound,
+            method_name,
+            kwargs,
+            format_result,
+            config.input_schema,
         )
 
     async def wrapper(**kwargs) -> Dict[str, Any]:
         context = context_getter()
         resource = context if callable(getattr(context, "acquire", None)) else None
-        return await _run_mcp_call(executor, invoke, format_result, kwargs, method_name, context, resource)
+        return await _run_mcp_call(
+            executor, invoke, format_result, kwargs, method_name, context, resource, config.cancellation_factory
+        )
 
     # Preserve original function metadata for MCP schema generation
     wrapper.__name__ = method_name
@@ -337,7 +393,7 @@ def create_static_tool_wrapper(
     """
     sig = inspect.signature(bound_method)
 
-    def invoke(**kwargs) -> Any:
+    def invoke(cancellation, /, **kwargs) -> Any:
         instance = bound_method.__self__
 
         # Check feature availability
@@ -345,10 +401,19 @@ def create_static_tool_wrapper(
             return {"success": 0, "error": "Feature not available", "result": None}
 
         # Call the actual method
-        return _call_with_plugin_transformers(instance, bound_method, method_name, kwargs, format_result)
+        return _call_with_plugin_transformers(
+            instance,
+            partial(bound_method, cancellation) if cancellation is not None else bound_method,
+            method_name,
+            kwargs,
+            format_result,
+            config.input_schema,
+        )
 
     async def wrapper(**kwargs) -> Dict[str, Any]:
-        return await _run_mcp_call(executor, invoke, format_result, kwargs, method_name, resource, resource)
+        return await _run_mcp_call(
+            executor, invoke, format_result, kwargs, method_name, resource, resource, config.cancellation_factory
+        )
 
     # Preserve original function metadata
     wrapper.__name__ = method_name
@@ -402,7 +467,7 @@ def register_dynamic_tools(
             format_result=format_result,
             executor=executor,
         )
-        mcp.tool()(wrapper)
+        _add_tool(mcp, wrapper, config)
 
 
 def register_static_tools(
@@ -433,22 +498,23 @@ def register_static_tools(
             format_result=self._format_result,
         )
     """
-    for name, _, config in get_mcp_tools(type(tool_instance)):
+    configured = getattr(tool_instance, "configured_mcp_tools", None)
+    tools = get_mcp_tools(type(tool_instance)) + (configured() if configured is not None else [])
+    for name, method, config in tools:
         # Check availability at registration time if requested
         if skip_unavailable and config.availability_check:
             if not getattr(tool_instance, config.availability_check, False):
                 continue
 
-        bound_method = getattr(tool_instance, name)
         wrapper = create_static_tool_wrapper(
             method_name=name,
-            bound_method=bound_method,
+            bound_method=_bound(tool_instance, name, method, config),
             config=config,
             format_result=format_result,
             executor=executor,
             resource=resource,
         )
-        mcp.tool()(wrapper)
+        _add_tool(mcp, wrapper, config)
 
 
 # ============================================================================

@@ -15,17 +15,7 @@
     "filesystem_tools.glob": "read",
     "filesystem_tools.grep": "read",
     "filesystem_tools.read_file": "read",
-    "filesystem_tools.write_file": "write",
-    "semantic_tools.attribute_dimensions": "read",
-    "semantic_tools.attribute_metrics": "read",
-    "semantic_tools.describe_concept": "read",
-    "semantic_tools.find_concept_paths": "read",
-    "semantic_tools.get_dataset": "read",
-    "semantic_tools.get_metric": "read",
-    "semantic_tools.get_query_metrics_result": "read",
-    "semantic_tools.list_metrics": "read",
-    "semantic_tools.query_metrics": "read",
-    "semantic_tools.select_records": "read"
+    "filesystem_tools.write_file": "write"
   },
   "analytics_explorer": {
     "context_search_tools.get_reference_sql": "read",
@@ -41,17 +31,7 @@
     "db_tools.search_table": "read",
     "filesystem_tools.glob": "read",
     "filesystem_tools.grep": "read",
-    "filesystem_tools.read_file": "read",
-    "semantic_tools.attribute_dimensions": "read",
-    "semantic_tools.attribute_metrics": "read",
-    "semantic_tools.describe_concept": "read",
-    "semantic_tools.find_concept_paths": "read",
-    "semantic_tools.get_dataset": "read",
-    "semantic_tools.get_metric": "read",
-    "semantic_tools.get_query_metrics_result": "read",
-    "semantic_tools.list_metrics": "read",
-    "semantic_tools.query_metrics": "read",
-    "semantic_tools.select_records": "read"
+    "filesystem_tools.read_file": "read"
   },
   "ask_metrics": {
     "context_search_tools.list_subject_tree": "read",
@@ -60,13 +40,7 @@
     "filesystem_tools.glob": "read",
     "filesystem_tools.grep": "read",
     "filesystem_tools.read_file": "read",
-    "filesystem_tools.write_file": "write",
-    "semantic_tools.attribute_dimensions": "read",
-    "semantic_tools.attribute_metrics": "read",
-    "semantic_tools.get_dataset": "read",
-    "semantic_tools.get_metric": "read",
-    "semantic_tools.list_metrics": "read",
-    "semantic_tools.query_metrics": "read"
+    "filesystem_tools.write_file": "write"
   },
   "gen_sql": {
     "context_search_tools.get_reference_sql": "read",
@@ -92,16 +66,6 @@
     "db_tools.validate_ddl": "write",
     "filesystem_tools.edit_file": "write",
     "filesystem_tools.read_file": "read",
-    "filesystem_tools.write_file": "write",
-    "semantic_tools.attribute_dimensions": "read",
-    "semantic_tools.attribute_metrics": "read",
-    "semantic_tools.describe_concept": "read",
-    "semantic_tools.find_concept_paths": "read",
-    "semantic_tools.get_dataset": "read",
-    "semantic_tools.get_metric": "read",
-    "semantic_tools.list_metrics": "read",
-    "semantic_tools.query_metrics": "read",
-    "semantic_tools.select_records": "read",
-    "semantic_tools.validate_semantic": "read"
+    "filesystem_tools.write_file": "write"
   }
 }

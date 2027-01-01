@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import sqlite3
@@ -26,19 +24,30 @@ from datus.storage.embedding_models import EmbeddingModel
 from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
-from datus.tools.func_tool.semantic_tools import metric_list_item_name
 from datus.tools.permission.profiles import get_profile
 from datus.utils.path_manager import DatusPathManager
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, tool_call
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
 
 
-def _catalog_names(page: str) -> set[str]:
-    """Metric names on a ``list_metrics`` page: one ``- name (display_name) -- description`` line each."""
-    return {metric_list_item_name(line) for line in page.splitlines() if line.startswith("- ")}
+def _call(node, tool, /, **arguments):
+    """One call of an engine tool as the agent of ``node`` makes it."""
+    return node.semantic_tools.engine_tools().call(tool, arguments)
+
+
+def _metric_value(node, metric, **arguments) -> float:
+    """The value of a metric over all rows, as ``query_metrics`` answers it."""
+    result = _call(node, "query_metrics", metrics=[metric], **arguments)
+    assert result.success == 1, result.error
+    return float(result.result.splitlines()[-1])
+
+
+def _catalog_names(tree: str) -> set[str]:
+    """The metrics of a ``list_metrics`` tree: a line that ends in a colon is a model or a directory."""
+    lines = [line.strip() for line in tree.splitlines()]
+    return {line.split()[0] for line in lines if line and not line.endswith(":") and not line.startswith("datasource:")}
 
 
 def _use_dosi(agent_config, project_root):
@@ -210,9 +219,9 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert public_path == "subject/semantic_models/orders/orders_model.yml"
     assert config.path_manager.project_root.joinpath(public_path).is_file()
 
-    catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
+    catalog = node.semantic_tools.engine_tools().call("list_metrics", {})
     assert catalog.success == 1, catalog.error
-    assert "- revenue (Gross sales) -- Total order revenue" in catalog.result
+    assert "revenue -- Gross sales" in catalog.result
     assert _catalog_names(catalog.result) == {"revenue"}
 
     dry_run = node.semantic_tools.query_metrics(metrics=["revenue"], dry_run=True)
@@ -221,9 +230,9 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
 
     live = node.semantic_tools.query_metrics(metrics=["revenue"])
     assert live.success == 1, live.error
-    cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(live.result).result_id)
+    cached = live.result
     assert cached["columns"] == ["revenue"]
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
+    rows = cached["data"]
     assert len(rows) == 1
     assert float(rows[0]["revenue"]) == 450.0
 
@@ -252,14 +261,14 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert local.success == 1, local.error
     assert local.result["created"] == ["orders.order_count"]
     assert node._finalize_selected_osi_artifact() == public_path
-    catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
+    catalog = node.semantic_tools.engine_tools().call("list_metrics", {})
     assert catalog.success == 1, catalog.error
     assert _catalog_names(catalog.result) == {"revenue", "orders.order_count"}
-    assert "- orders.order_count (ON)" in catalog.result
-    assert "- revenue (Gross sales) -- Total order revenue" in catalog.result
+    assert "orders.order_count -- ON" in catalog.result
+    assert "revenue -- Gross sales" in catalog.result
     count = node.semantic_tools.query_metrics(metrics=["orders.order_count"])
     assert count.success == 1, count.error
-    count_rows = csv.DictReader(io.StringIO(parse_query_result_text(count.result).csv))
+    count_rows = count.result["data"]
     assert [int(row["order_count"]) for row in count_rows] == [3]
     assert {item["name"] for item in metric_rag.search_all_metrics()} == {"revenue", "orders.order_count"}
 
@@ -319,7 +328,7 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 },
                 "order_count",
             ),
-            tool_call("validate_semantic", {"scope": "all"}, "validate"),
+            tool_call("validate", {}, "validate"),
             tool_call("submit_semantic_delivery", {"status": "generated", "output": summary}, "delivery"),
             answer("The revenue and order count definitions are ready for review."),
         )
@@ -332,7 +341,7 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 for action in actions
                 if action.role == ActionRole.TOOL and action.status == ActionStatus.SUCCESS
             }
-            assert {"upsert_osi_datasets", "upsert_osi_metrics", "validate_semantic", "submit_semantic_delivery"} <= (
+            assert {"upsert_osi_datasets", "upsert_osi_metrics", "validate", "submit_semantic_delivery"} <= (
                 successful_tools
             )
             assert actions[-1].status == ActionStatus.SUCCESS, actions[-1].output
@@ -357,23 +366,34 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
 
 @pytest.mark.acceptance
 @pytest.mark.asyncio
-async def test_repeated_missing_target_stops_openai_compatible_model_stream(
+async def test_repeated_unknown_metric_stops_openai_compatible_model_stream(
     tmp_path, monkeypatch, restore_storage_defaults
 ):
     """Stop a real SDK run at the tool failure cap and release its model stream."""
     with isolated_connectors(), ModelServer().running() as server:
         config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
         config.workflow_permission_profile = "dangerous"
-        server.enqueue(*(tool_call("validate_semantic", {}, f"validate_{i}") for i in range(4)))
+        models = config.path_manager.semantic_model_path("orders")
+        models.mkdir(parents=True, exist_ok=True)
+        (models / "orders.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "version": "0.3.0.dev0",
+                    "name": "sales",
+                    "datasets": [_orders_dataset()],
+                    "metrics": [_revenue_metric()],
+                }
+            )
+        )
+        server.enqueue(*(tool_call("get_metric", {"name": "missing"}, f"get_{i}") for i in range(4)))
         node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
-        node.input = SemanticNodeInput(user_message="Validate the selected semantic model.")
+        node.input = SemanticNodeInput(user_message="Find the missing metric.")
         try:
             actions = [action async for action in node.execute_stream(ActionHistoryManager())]
             assert len(server.requests) == 4
             assert actions[-1].status == ActionStatus.FAILED
-            assert actions[-1].output["status"] == "blocked"
-            assert actions[-1].output["blocker_code"] == "semantic_model_required"
-            assert "list_existing_osi_semantic_models" in actions[-1].output["response"]
+            assert "repeated tool failures" in actions[-1].output["response"]
+            assert "missing" in actions[-1].output["response"]
         finally:
             await node.aclose()
 
@@ -451,15 +471,15 @@ async def test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm(
     found = node.filesystem_func_tool.glob(model_path.name, str(model_path.parent))
     assert found.success == 1, found.error
     assert found.result["files"] == actions[-1].output["semantic_models"]
-    metric_catalog = node.semantic_tools.list_metrics(limit=50, offset=0)
+    metric_catalog = node.semantic_tools.engine_tools().call("list_metrics", {})
     assert metric_catalog.success == 1, metric_catalog.error
     assert "school_count" in _catalog_names(metric_catalog.result)
 
     # Query the generated metric independently of the agent's final response.
     result = node.semantic_tools.query_metrics(metrics=["school_count"])
     assert result.success == 1, result.error
-    cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(result.result).result_id)
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
+    cached = result.result
+    rows = cached["data"]
     assert len(rows) == 1
     connector = node.db_func_tool.connector
     oracle = connector.execute_query("SELECT COUNT(*) AS school_count FROM schools", result_format="list")
@@ -503,11 +523,11 @@ class Runtime:
     async def finalize(self, result, context):
         snapshot = await self.host.semantic_authoring.prepare()
         checked = await self.host.call_tool(
-            "semantic_tools.validate_semantic", {"semantic_model_name": snapshot["semantic_model_name"]}
+            "semantic_tools.validate", {}
         )
         if not checked["success"]:
             raise ValueError(checked["error"])
-        path = checked["result"]["semantic_model_file"]
+        path = snapshot["semantic_model_file"]
         read = await self.host.call_tool("filesystem_tools.read_file", {"path": path})
         if not read["success"] or path != snapshot["semantic_model_file"]:
             raise ValueError("The validated draft must be readable at its project-relative path")
@@ -531,7 +551,7 @@ def create_runtime(config, host):
             "semantic_tools.plan_osi_semantic_model_target",
             "semantic_tools.upsert_osi_datasets",
             "semantic_tools.upsert_osi_metrics",
-            "semantic_tools.validate_semantic",
+            "semantic_tools.validate",
             "filesystem_tools.read_file",
             "filesystem_tools.glob",
             "db_tools.execute_sql",
@@ -565,8 +585,8 @@ def create_runtime(config, host):
         assert len(found["result"]["files"]) == 1
         queried = node.semantic_tools.query_metrics(metrics=["school_count"])
         assert queried.success == 1, queried.error
-        cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
-        rows = list(csv.DictReader(io.StringIO(cached["csv"])))
+        cached = queried.result
+        rows = cached["data"]
         oracle = node._semantic_authoring_session.db_func_tool.connector.execute_query(
             "SELECT COUNT(*) AS school_count FROM schools", result_format="list"
         )
@@ -620,3 +640,39 @@ def test_dataset_metric_native_publication_and_source_recovery(tmp_path, monkeyp
     assert node._finalize_selected_osi_artifact() == path
     assert not target.exists()
     assert MetricRAG(config).resolve_exact_metrics("orders.revenue") == []
+
+
+@pytest.mark.acceptance
+def test_deliver_direct_expression_and_refuse_missing_reference(tmp_path, monkeypatch, restore_storage_defaults):
+    from datus.tools.semantic_tools.metric_identity import metric_uid
+
+    config = _deterministic_dosi_config(tmp_path, monkeypatch)
+    with sqlite3.connect(tmp_path / "orders.sqlite") as db:
+        db.executemany("INSERT INTO orders VALUES (?, 'east', ?)", [(i, 100) for i in range(4, 12)] + [(12, 180)])
+    node = SemanticModelingAgenticNode(config, execution_mode="workflow")
+    editor = node.semantic_model_editing_tools
+    path = "subject/semantic_models/orders/shop.yml"
+    target = config.path_manager.project_root / path
+    assert editor.upsert_osi_datasets(path, [_orders_dataset()], create_model_name="shop").success == 1
+    local = [
+        {"name": "revenue", "expression": {"sql": "SUM(amount)"}},
+        {"name": "order_count", "expression": {"sql": "COUNT(order_id)"}},
+    ]
+    assert editor.upsert_osi_metrics(path, local, dataset="orders").success == 1
+    metric = {"name": "average_order", "expression": {"sql": "AGG(orders.revenue) / AGG(orders.order_count)"}}
+    saved = editor.upsert_osi_metrics(path, [metric])
+    assert saved.success == 1, saved.error
+    before = target.read_bytes()
+    rejected = editor.upsert_osi_metrics(
+        path, [{"name": "average_order", "expression": {"sql": "AGG(orders.missing)"}}]
+    )
+    assert rejected.success == 0 and "missing" in rejected.error
+    assert target.read_bytes() == before
+    assert node._finalize_selected_osi_artifact() == path
+    [written] = yaml.safe_load(target.read_text())["metrics"]
+    uid = metric_uid(written)
+    assert len(uid) == 24
+    assert written == {**metric, "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"uid": uid}}]}
+    result = node.semantic_tools.query_metrics(metrics=["average_order"])
+    assert result.success == 1, result.error
+    assert result.result["data"][0]["average_order"] == pytest.approx(119.1667, abs=0.0001)

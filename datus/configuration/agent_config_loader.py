@@ -410,6 +410,12 @@ def load_agent_config(reload: bool = False, create_if_missing: bool = False, **k
 
         if override_kwargs:
             agent_config.override_by_args(**override_kwargs)
+    # File startup is the only boundary that owns every configured agent.
+    from datus.configuration.agent_names import validate_agent_names
+
+    validate_agent_names(
+        agent_config, {**agent_config.agentic_nodes, "agent.permissions": {"permissions": agent_raw.get("permissions")}}
+    )
     # Resolve current_datasource when an unambiguous default exists. Priority
     # already applied upstream:
     #   1. ``./.datus/config.yml::default_datasource`` (via _apply_project_override)
