@@ -106,6 +106,17 @@ providers:
       - google/gemini-2.5-pro
       - deepseek/deepseek-chat
 
+  xindu:
+    type: openai
+    base_url: https://xindu.xyz/v1
+    api_key_env: XINDU_API_KEY
+    api_key_url: https://xindu.xyz
+    default_model: claude-opus-5-6
+    models:
+      - claude-opus-5-6
+      - gpt-6.3-astra
+      - gemini-4-argon
+
   # Coding Plan providers (vendor Anthropic-compatible endpoints)
   alibaba_coding:
     type: claude

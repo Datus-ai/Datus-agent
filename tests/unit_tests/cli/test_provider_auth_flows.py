@@ -18,6 +18,11 @@ from datus.cli import provider_auth_flows
 pytestmark = pytest.mark.ci
 
 
+@pytest.mark.parametrize("value", [None, "http://example.org", "https://example.org/[/]", "https://example.org/\x1b"])
+def test_key_link_rejects_unsafe_terminal_input(value) -> None:
+    assert provider_auth_flows.api_key_url({"api_key_url": value}) == ""
+
+
 @pytest.fixture
 def console():
     import io

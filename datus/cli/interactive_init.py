@@ -22,9 +22,9 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from datus.cli._cli_utils import select_choice
-from datus.cli.cli_styles import print_error
+from datus.cli.cli_styles import print_error, print_info
 from datus.cli.init_util import detect_db_connectivity
-from datus.cli.provider_auth_flows import configure_claude_subscription, configure_codex_oauth
+from datus.cli.provider_auth_flows import api_key_url, configure_claude_subscription, configure_codex_oauth
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.project_config import ProjectOverride, ProjectTarget, save_project_override
 from datus.utils.loggings import configure_entrypoint_logging, get_logger, print_rich_exception
@@ -231,6 +231,8 @@ class InteractiveInit:
 
     def _configure_api_key_provider(self, provider: str, provider_info: dict) -> bool:
         """Prompt for API key + base URL, test connectivity, stage credentials."""
+        if url := api_key_url(provider_info):
+            print_info(self.console, f"Get an API key: [link={url}]{url}[/]")
         api_key = getpass("- Enter your API key: ")
         if not api_key.strip():
             self.console.print("❌ API key cannot be empty")

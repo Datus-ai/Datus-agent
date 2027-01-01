@@ -9,17 +9,20 @@ CI-level: zero external deps, zero network, zero API keys.
 """
 
 import json
+from importlib.resources import files
 from unittest.mock import Mock, patch
 
 import httpx
 import litellm
 import pytest
+import yaml
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from datus.configuration.agent_config import ModelConfig
+from datus.configuration.agent_config import AgentConfig, ModelConfig
+from datus.models.base import LLMBaseModel
 from datus.models.openai_model import OpenAIModel
 from datus.models.request_capacity import ContextCapacityError
 from datus.observability.config import TracingConfig
@@ -125,6 +128,30 @@ class TestOpenAIModel:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         with pytest.raises(ValueError, match="OPENAI_API_KEY"):
             self._make(api_key="")
+
+    @pytest.mark.parametrize("name", ["gpt-6.3-astra", "claude-opus-5-6", "gemini-4-argon"])
+    def test_xindu_catalog_uses_dedicated_key_and_chat(self, tmp_path, monkeypatch, chat_http, name):
+        catalog = yaml.safe_load(files("datus").joinpath("conf/providers.yml").read_text(encoding="utf-8"))
+        assert name in catalog["providers"]["xindu"]["models"]
+        cfg = AgentConfig(nodes={}, home=str(tmp_path), project_root=str(tmp_path), skip_init_dirs=True)
+        cfg.set_provider_catalog(catalog)
+        monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+        monkeypatch.delenv("XINDU_API_KEY", raising=False)
+        assert not cfg.provider_available("xindu")
+        with pytest.raises(ValueError, match="xindu"):
+            LLMBaseModel.from_config(cfg.resolve_model_ref(f"xindu/{name}"))
+        assert not chat_http.requests
+
+        monkeypatch.setenv("XINDU_API_KEY", "dedicated")
+        assert cfg.provider_available("xindu")
+        model = LLMBaseModel.from_config(cfg.resolve_model_ref(f"xindu/{name}"))
+        assert model.generate("prompt", max_tokens=1000) == "done"
+        assert len(chat_http.requests) == 1
+        request = chat_http.requests[0]
+        assert request.url == "https://xindu.xyz/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer dedicated"
+        assert chat_http.bodies[0]["model"] == name
+        assert cfg.resolve_model_ref("openai/gpt-5.4").api_key == "unrelated"
 
     @pytest.mark.parametrize("name", ["gpt-6-luna", "gpt-6.1-terra", "openai/gpt-6-luna"])
     def test_native_json(self, transport, name):
