@@ -264,6 +264,7 @@ class ChatCompletionsDialect:
             params["max_completion_tokens" if self.uses_completion_tokens else "max_tokens"] = limit
 
         effort = params.pop("reasoning_effort", None)
+        explicit_effort = "reasoning_effort" in body
         if self.provider in {"deepseek", "kimi", "openrouter"}:
             effort = body.pop("reasoning_effort", effort)
         if effort == "off":
@@ -276,6 +277,10 @@ class ChatCompletionsDialect:
                     body.update(thinking={"type": "disabled"}, reasoning_effort="none")
                 elif effort:
                     body["thinking"] = {"type": "enabled"}
+                    # Preserve explicit gateway overrides. Ordinary SDK reasoning
+                    # settings still map only to DeepSeek's thinking switch.
+                    if explicit_effort:
+                        body["reasoning_effort"] = effort
                 pad = body.get("thinking") == {"type": "enabled"} or (
                     "thinking" not in body and name.startswith(("deepseek-reasoner", "deepseek-v4"))
                 )
