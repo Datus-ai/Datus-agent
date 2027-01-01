@@ -753,6 +753,36 @@ class TestConfigureLLMSubscriptionOAuth:
             assert init._pending_target.provider == "claude_subscription"
             assert init._pending_target.model == "claude-sonnet-4-6"
 
+    @pytest.mark.parametrize("source", ["macOS Keychain", "~/.claude/.credentials.json", "env CLAUDE_CODE_OAUTH_TOKEN"])
+    def test_auto_detected_subscription_is_not_copied_to_yaml(self, tmp_path, source):
+        init = InteractiveInit(user_home=str(tmp_path))
+        init.conf_dir.mkdir(parents=True, exist_ok=True)
+        provider = "claude_subscription"
+        token = "synthetic-detected-token"
+        catalog = {
+            "providers": {
+                provider: {
+                    "type": "claude",
+                    "auth_type": "subscription",
+                    "default_model": "claude-sonnet-4-6",
+                    "models": ["claude-sonnet-4-6"],
+                }
+            }
+        }
+        with (
+            patch.object(init, "_load_provider_catalog", return_value=catalog),
+            patch("datus.cli.interactive_init.select_choice", return_value=provider),
+            patch("datus.cli.provider_auth_flows.select_choice", return_value="claude-sonnet-4-6"),
+            patch("datus.auth.claude_credential.get_claude_subscription_token", return_value=(token, source)),
+            patch("datus.cli.interactive_init.save_project_override", return_value=tmp_path / "project.yml"),
+        ):
+            assert init._configure_llm()
+            assert init._save_configuration()
+
+        saved = yaml.safe_load((init.conf_dir / "agent.yml").read_text(encoding="utf-8"))
+        assert saved["agent"]["providers"][provider] == {"auth_type": "subscription"}
+        assert init._pending_target.model == "claude-sonnet-4-6"
+
     def test_oauth_helper_failure_returns_false(self):
         """If the OAuth helper returns None (login failed), the flow aborts."""
         with tempfile.TemporaryDirectory() as tmpdir:

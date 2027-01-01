@@ -146,10 +146,7 @@ class TestProviderList:
         ):
             app._on_provider_enter()
         assert app._view == _View.PROVIDER_MODELS
-        cfg.set_provider_config.assert_called_once()
-        persist_kwargs = cfg.set_provider_config.call_args.kwargs
-        assert persist_kwargs["auth_type"] == "subscription"
-        assert persist_kwargs["api_key"] == "sk-ant-oat01-abc"
+        cfg.set_provider_config.assert_not_called()
 
     def test_oauth_provider_enter_exits_with_needs_oauth(self):
         cfg = _stub_agent_config()
@@ -619,7 +616,7 @@ class TestApplySeed:
             early = app._apply_seed()
         assert early is None
         assert app._view == _View.PROVIDER_MODELS
-        cfg.set_provider_config.assert_called_once()
+        cfg.set_provider_config.assert_not_called()
 
     def test_seed_unknown_provider_is_ignored(self):
         app = _build()

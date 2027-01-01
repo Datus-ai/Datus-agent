@@ -387,14 +387,7 @@ class ModelApp:
             self._enter_cred_form(provider)
             return None
         if auth_type == "subscription":
-            token = self._try_auto_detect_subscription_token(provider)
-            if token:
-                self._cfg.set_provider_config(
-                    provider=provider,
-                    api_key=token,
-                    base_url=str(meta.get("base_url") or "") or None,
-                    auth_type="subscription",
-                )
+            if self._try_auto_detect_subscription_token(provider):
                 self._availability[provider] = True
                 self._enter_provider_models(provider)
                 return None
@@ -613,7 +606,7 @@ class ModelApp:
         provider = self._active_provider or ""
         return [
             ("bold", f"  Configure provider: {_display_name(provider)}\n"),
-            ("class:model-app.dim", "  Paste your subscription token (e.g. sk-ant-oat01-...)\n"),
+            ("class:model-app.dim", "  Paste the token from claude setup-token (Datus does not refresh it)\n"),
         ]
 
     def _render_add_header(self) -> List[Tuple[str, str]]:
@@ -894,14 +887,7 @@ class ModelApp:
             self._enter_cred_form(provider)
         elif auth_type == "subscription":
             # Try auto-detection first; only ask if it fails.
-            token = self._try_auto_detect_subscription_token(provider)
-            if token:
-                self._cfg.set_provider_config(
-                    provider=provider,
-                    api_key=token,
-                    base_url=str(meta.get("base_url") or "") or None,
-                    auth_type="subscription",
-                )
+            if self._try_auto_detect_subscription_token(provider):
                 self._availability[provider] = True
                 self._enter_provider_models(provider)
             else:
