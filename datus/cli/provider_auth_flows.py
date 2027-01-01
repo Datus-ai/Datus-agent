@@ -18,6 +18,7 @@ that via :meth:`datus.models.base.LLMBaseModel.test_connection`.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from rich.console import Console
@@ -26,6 +27,12 @@ from datus.cli._cli_utils import prompt_input, select_choice
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+
+def api_key_url(provider_config: Dict[str, Any]) -> str:
+    """Only render plain HTTPS links in Rich markup and terminal prompts."""
+    url = provider_config.get("api_key_url")
+    return url if isinstance(url, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~/-]*)?", url) else ""
 
 
 def _select_model(console: Console, provider_config: Dict[str, Any]) -> str:

@@ -576,6 +576,21 @@ class TestDisplayMethods:
 
 
 class TestConfigureLLM:
+    @pytest.mark.parametrize("provider", ["openai", "xindu"])
+    def test_key_link_only_for_selected_provider(self, tmp_path: Path, provider: str) -> None:
+        init = InteractiveInit(user_home=str(tmp_path))
+        output = io.StringIO()
+        init.console = Console(file=output, force_terminal=True, width=120)
+        with (
+            patch("datus.cli.interactive_init.select_choice", return_value=provider),
+            patch("datus.cli.interactive_init.getpass", return_value=""),
+            patch.object(init, "_test_llm_connectivity") as probe,
+        ):
+            assert init._configure_llm() is False
+
+        assert (";https://xindu.xyz\x1b\\" in output.getvalue()) == (provider == "xindu")
+        probe.assert_not_called()
+
     def test_empty_api_key_returns_false(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             init = InteractiveInit(user_home=tmpdir)

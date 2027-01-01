@@ -71,6 +71,28 @@ def _build(**overrides) -> ModelApp:
 
 
 class TestProviderList:
+    def test_xindu_setup_shows_dedicated_key_and_restores_peer_header(self) -> None:
+        cfg = _stub_agent_config()
+        cfg.provider_catalog["providers"]["xindu"] = {
+            "type": "openai",
+            "base_url": "https://xindu.xyz/v1",
+            "api_key_env": "XINDU_API_KEY",
+            "api_key_url": "https://xindu.xyz",
+            "models": ["claude-opus-5-6"],
+        }
+        app = ModelApp(cfg, Console(file=io.StringIO(), no_color=True))
+        assert "xindu" in app._providers_for_tab(_Tab.PROVIDERS)
+        app._enter_cred_form("xindu")
+        header = "".join(text for _, text in app._render_cred_header())
+        assert "Configure provider: Xindu" in header
+        assert "Get an API key: https://xindu.xyz" in header
+        assert "XINDU_API_KEY" in header
+        assert app._cred_base_url.text == "https://xindu.xyz/v1"
+        app._enter_cred_form("openai")
+        peer_header = "".join(text for _, text in app._render_cred_header())
+        assert "OPENAI_API_KEY" in peer_header
+        assert "xindu.xyz" not in peer_header
+
     def test_providers_tab_excludes_plan_entries(self):
         """``Providers`` tab hides subscription / OAuth / coding-plan providers."""
         app = _build()

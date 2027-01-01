@@ -213,6 +213,10 @@ ssl_verify（agent.yml）  →  SSL_VERIFY 环境变量  →  SSL_CERT_FILE 环�
 | `minimax` | `MiniMax-M2.7`、`MiniMax-M2.5` | `minimax` | API Key |
 | `glm` | `glm-5`、`glm-4.7` | `glm` | API Key |
 | `openrouter` | `anthropic/claude-sonnet-4`、`openai/gpt-4o` | `openrouter` | API Key |
+| `xindu` | `claude-opus-5-6`、`gpt-6.3-astra`、`gemini-4-argon` | `openai` | [获取 API Key](https://xindu.xyz) |
+
+设置 `XINDU_API_KEY` 后，在 `/model` 中选择 **Xindu**。Datus 使用现有的 OpenAI 兼容客户端，
+向 `https://xindu.xyz/v1/chat/completions` 发送请求。表中列出的是示例模型，实际访问权限与协议支持取决于你的密钥和所选模型。
 
 !!! tip "OpenRouter —— 一把 Key，300+ 模型"
     `openrouter` 是统一网关：一个 `OPENROUTER_API_KEY` 即可路由到任意厂商。

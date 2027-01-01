@@ -46,6 +46,7 @@ from prompt_toolkit.widgets import TextArea
 from rich.console import Console
 
 from datus.cli.cli_styles import CLR_CURRENT, CLR_CURSOR, SYM_ARROW, print_error, render_tui_title_bar
+from datus.cli.provider_auth_flows import api_key_url
 from datus.configuration.agent_config import AgentConfig, ProviderConfig
 from datus.utils.loggings import get_logger
 
@@ -71,6 +72,7 @@ _MAX_LIST_ROWS = 15
 # no config migration is required.
 _DISPLAY_NAME_OVERRIDES: Dict[str, str] = {
     "claude_subscription": "claude code",
+    "xindu": "Xindu",
 }
 
 
@@ -600,11 +602,14 @@ class ModelApp:
 
     def _render_cred_header(self) -> List[Tuple[str, str]]:
         provider = self._active_provider or ""
-        default_base = str((self._provider_meta.get(provider) or {}).get("base_url", ""))
-        env = (self._provider_meta.get(provider) or {}).get("api_key_env")
+        meta = self._provider_meta.get(provider) or {}
+        default_base = str(meta.get("base_url", ""))
+        env = meta.get("api_key_env")
+        url = api_key_url(meta)
+        key_link = f"    Get an API key: {url}" if url else ""
         hint = f"  Hint: leave API Key empty to use env var {env}" if env else ""
         return [
-            ("bold", f"  Configure provider: {_display_name(provider)}\n"),
+            ("bold", f"  Configure provider: {_display_name(provider)}{key_link}\n"),
             ("class:model-app.dim", f"  Default base_url: {default_base}\n"),
             ("class:model-app.dim", hint),
         ]

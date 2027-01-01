@@ -322,6 +322,12 @@ Providers are defined in `conf/providers.yml` and activated by adding credential
 | `minimax` | `MiniMax-M2.7`, `MiniMax-M2.5` | `minimax` | API key |
 | `glm` | `glm-5`, `glm-4.7` | `glm` | API key |
 | `openrouter` | `anthropic/claude-sonnet-4`, `openai/gpt-4o` | `openrouter` | API key |
+| `xindu` | `claude-opus-5-6`, `gpt-6.3-astra`, `gemini-4-argon` | `openai` | [Get an API key](https://xindu.xyz) |
+
+To use Xindu, set `XINDU_API_KEY` and select **Xindu** in `/model`. Datus sends
+requests to `https://xindu.xyz/v1/chat/completions` using its existing
+OpenAI-compatible client. The listed models are examples. Access and protocol
+support depend on your key and the selected model.
 
 !!! tip "OpenRouter — one key, 300+ models"
     `openrouter` is a unified gateway: a single `OPENROUTER_API_KEY` routes to any

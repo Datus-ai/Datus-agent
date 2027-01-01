@@ -101,6 +101,18 @@ providers:
       mode: not-tested
       nodeids: []
 
+  xindu:
+    required_env:
+      - XINDU_API_KEY
+    deterministic:
+      inherits_from: openai
+      nodeids:
+        - tests/unit_tests/models/test_openai_model.py::TestOpenAIModel::test_xindu_catalog_uses_dedicated_key_and_chat
+        - tests/unit_tests/models/test_openai_model.py::TestOpenAIModel::test_named_gateway_does_not_borrow_openai_credentials
+    live_provider_health:
+      mode: not-tested
+      nodeids: []
+
   alibaba_coding:
     required_env:
       - ALIBABA_CODING_API_KEY
