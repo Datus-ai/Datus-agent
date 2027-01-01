@@ -463,6 +463,17 @@ def test_sync_generation_recovers_from_http_timeout(chat_http, monkeypatch, stat
     assert chat_http.bodies[0] == chat_http.bodies[1]
 
 
+@pytest.mark.asyncio
+async def test_deepseek_explicit_gateway_effort_survives_sdk_conversion(chat_http):
+    model = build("deepseek", "deepseek-v4-flash", base_url=PRIVATE, reasoning_effort="high")
+    agent = model._build_agent("hello", str, False, {}, [])
+    agent.model_settings.extra_body = {"reasoning_effort": "low"}
+    await invoke(agent)
+    [body] = chat_http.bodies
+    assert body["reasoning_effort"] == "low"
+    assert body["thinking"] == {"type": "enabled"}
+
+
 def test_extra_body_limit_and_reasoning_take_precedence(chat_http):
     model = build("openai", "Qwen3.5-397B", reasoning_effort="high")
     model.generate("hello", max_tokens=1024, extra_body={"max_completion_tokens": 512, "reasoning_effort": "low"})

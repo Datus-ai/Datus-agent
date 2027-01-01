@@ -55,6 +55,9 @@ async def test_chat_stream_reaches_model_and_completes(product):
     node, _ = await run_chat(config, "What can you help me with?")
     assert "explore" in node.result.response
     assert server.requests[0]["stream"] is True
+    # Chat with no explicit provider overrides must leave reasoning to the gateway.
+    assert "reasoning_effort" not in server.requests[0]
+    assert "thinking" not in server.requests[0]
     offered = {tool["function"]["name"] for tool in server.requests[0]["tools"]}
     assert {"execute_sql", "list_tables", "describe_table"} <= offered
 
