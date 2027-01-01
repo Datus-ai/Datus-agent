@@ -24,6 +24,7 @@ import yaml
 from datus.cli.bootstrap_bi_subagents import build_sub_agent_name
 from datus.configuration.agent_config_loader import load_agent_config
 from tests.conftest import TEST_CONF_DIR
+from tests.helpers.semantic_metrics import query_metric_total
 
 
 def _print_mode_tool_calls(stdout: str) -> list[dict]:
@@ -475,14 +476,6 @@ def _publish_order_metric(config, subject_path: list[str]) -> str:
     return metric_name
 
 
-def _query_metric_total(semantic, name: str) -> float:
-
-    result = semantic.query_metrics(metrics=[name])
-    assert result.success == 1, result.error
-    (row,) = result.result["data"]
-    return float(row[name])
-
-
 @pytest.mark.nightly
 @pytest.mark.product_e2e
 @pytest.mark.timeout(1200)
@@ -574,14 +567,14 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     other_name = _publish_order_metric(saved, subject_path=metric_path)
     all_metrics = MetricRAG(saved).search_all_metrics()
     assert [*metric_path, other_name] in [[*row["subject_path"], row["name"]] for row in all_metrics]
-    assert _query_metric_total(SemanticTools(saved), other_name) == pytest.approx(float(expected_orders))
+    assert query_metric_total(SemanticTools(saved), other_name) == pytest.approx(float(expected_orders))
 
     for node_name in (name, f"{name}_attribution"):
         metrics = MetricRAG(saved, sub_agent_name=node_name).search_all_metrics()
         assert [[*row["subject_path"], row["name"]] for row in metrics] == [metric_path], node_name
 
     attribution = create_interactive_node(f"{name}_attribution", saved).semantic_tools
-    assert _query_metric_total(attribution, metric_path[-1]) == pytest.approx(float(expected_revenue))
+    assert query_metric_total(attribution, metric_path[-1]) == pytest.approx(float(expected_revenue))
     denied = attribution.query_metrics(metrics=[other_name])
     assert denied.success == 0
     assert "outside this agent's configured metric scope" in denied.error

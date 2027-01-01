@@ -25,8 +25,10 @@ from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
 from datus.tools.permission.profiles import get_profile
+from datus.tools.semantic_tools.dosi.model import split_metric_name
 from datus.utils.path_manager import DatusPathManager
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, tool_call
+from tests.helpers.semantic_metrics import query_metric_total
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
@@ -45,9 +47,22 @@ def _metric_value(node, metric, **arguments) -> float:
 
 
 def _catalog_names(tree: str) -> set[str]:
-    """The metrics of a ``list_metrics`` tree: a line that ends in a colon is a model or a directory."""
-    lines = [line.strip() for line in tree.splitlines()]
-    return {line.split()[0] for line in lines if line and not line.endswith(":") and not line.startswith("datasource:")}
+    """Ignore model and directory headers, including headers with inline descriptions."""
+    names = set()
+    for line in tree.splitlines():
+        if line.strip():
+            name = line.split()[0]
+            if not name.endswith(":"):
+                names.add(name)
+    return names
+
+
+def _query_catalog_total(node, short_name: str) -> float:
+    catalog = _call(node, "list_metrics")
+    assert catalog.success == 1, catalog.error
+    matches = [name for name in _catalog_names(catalog.result) if split_metric_name(name)[1] == short_name]
+    assert len(matches) == 1, catalog.result
+    return query_metric_total(node.semantic_tools, matches[0])
 
 
 def _use_dosi(agent_config, project_root):
@@ -266,10 +281,8 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert _catalog_names(catalog.result) == {"revenue", "orders.order_count"}
     assert "orders.order_count -- ON" in catalog.result
     assert "revenue -- Gross sales" in catalog.result
-    count = node.semantic_tools.query_metrics(metrics=["orders.order_count"])
-    assert count.success == 1, count.error
-    count_rows = count.result["data"]
-    assert [int(row["order_count"]) for row in count_rows] == [3]
+    assert _query_catalog_total(node, "order_count") == 3
+    assert _query_catalog_total(node, "revenue") == 450.0
     assert {item["name"] for item in metric_rag.search_all_metrics()} == {"revenue", "orders.order_count"}
 
     runtime = node.semantic_tools.runtime
@@ -471,20 +484,11 @@ async def test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm(
     found = node.filesystem_func_tool.glob(model_path.name, str(model_path.parent))
     assert found.success == 1, found.error
     assert found.result["files"] == actions[-1].output["semantic_models"]
-    metric_catalog = node.semantic_tools.engine_tools().call("list_metrics", {})
-    assert metric_catalog.success == 1, metric_catalog.error
-    assert "school_count" in _catalog_names(metric_catalog.result)
-
-    # Query the generated metric independently of the agent's final response.
-    result = node.semantic_tools.query_metrics(metrics=["school_count"])
-    assert result.success == 1, result.error
-    cached = result.result
-    rows = cached["data"]
-    assert len(rows) == 1
+    total = _query_catalog_total(node, "school_count")
     connector = node.db_func_tool.connector
     oracle = connector.execute_query("SELECT COUNT(*) AS school_count FROM schools", result_format="list")
     assert oracle.success is True, oracle.error
-    assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
+    assert total == oracle.sql_return[0]["school_count"]
 
 
 @pytest.mark.asyncio
@@ -493,8 +497,10 @@ async def test_private_semantic_runtime_authors_queryable_model_with_real_llm(
     nightly_agent_config, tmp_path, monkeypatch, restore_storage_defaults, plugin_env
 ):
     """The model authors through selected native tools; a plain plugin finalizes via host."""
+    import dosi_engine.skills
+
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
-    from datus.tools.permission.profiles import get_profile
+    from datus.tools.skill_tools.skill_config import SkillConfig
 
     assert os.environ.get("DEEPSEEK_API_KEY"), "Semantic modeling requires DEEPSEEK_API_KEY"
     _use_deterministic_embeddings(monkeypatch)
@@ -540,6 +546,8 @@ def create_runtime(config, host):
 """
         },
     )
+    # plugin_env replaces the entry points that normally register the Dosi skills.
+    config.skills_config = SkillConfig.from_dict({"directories": [str(dosi_engine.skills.directory())]})
     config.active_profile_name = "dangerous"
     config.permissions_config = get_profile("dangerous")
     config.agentic_nodes["semantic_modeling"] = {
@@ -576,23 +584,17 @@ def create_runtime(config, host):
         assert actions[-1].output["status"] == "generated"
         target = config.path_manager.project_root / actions[-1].output["semantic_models"][0]
         assert target.is_file()
-        references = node.filesystem_func_tool.session_data_dir / "semantic_authoring"
-        found = await node._host.call_tool(
-            "filesystem_tools.glob", {"path": str(references), "pattern": "**/osi-core.yaml"}
-        )
-        assert found["success"] == 1, found["error"]
-        assert found["result"]["files"] == [str(path) for path in references.rglob("osi-core.yaml")]
-        assert len(found["result"]["files"]) == 1
-        queried = node.semantic_tools.query_metrics(metrics=["school_count"])
-        assert queried.success == 1, queried.error
-        cached = queried.result
-        rows = cached["data"]
+        skill = node.skill_manager.get_skill("dosi-modeling")
+        reference = skill.location / "references" / "core.md"
+        read = await node._host.call_tool("filesystem_tools.read_file", {"path": str(reference)})
+        assert read["success"] == 1, read["error"]
+        assert read["result"] == reference.read_text(encoding="utf-8")
+        total = _query_catalog_total(node, "school_count")
         oracle = node._semantic_authoring_session.db_func_tool.connector.execute_query(
             "SELECT COUNT(*) AS school_count FROM schools", result_format="list"
         )
         assert oracle.success is True, oracle.error
-        assert len(rows) == 1
-        assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
+        assert total == oracle.sql_return[0]["school_count"]
     finally:
         await node.aclose()
 

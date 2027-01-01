@@ -15,18 +15,20 @@ from __future__ import annotations
 
 import copy
 import re
+import shutil
 from pathlib import Path
-from types import SimpleNamespace
 
 import duckdb
 import pytest
 
 from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
+from datus.configuration.agent_config import DbConfig
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ontology_analyst_agentic_node_models import OntologyAnalystNodeInput
 from datus.tools.semantic_tools.dosi.engine import binding_supports_ontology
 from datus.utils.loggings import get_logger
+from datus.utils.path_manager import DatusPathManager
 
 logger = get_logger(__name__)
 
@@ -46,7 +48,7 @@ pytestmark = [
 
 
 @pytest.fixture
-def ontology_agent_config(tmp_path, monkeypatch):
+def ontology_agent_config(tmp_path):
     """The acceptance config (real LLM) with its datasource pointed at the aviation model, ontology and seed.
 
     Built on a DuckDB datasource rather than ``nightly_agent_config``, which
@@ -60,11 +62,16 @@ def ontology_agent_config(tmp_path, monkeypatch):
     with duckdb.connect(str(database)) as connection:
         connection.execute((MODEL_DIR / "seed.sql").read_text(encoding="utf-8"))
 
-    path_manager = nightly_agent_config.path_manager
-    monkeypatch.setattr(path_manager, "semantic_model_path", lambda datasource: MODEL_DIR)
-    monkeypatch.setattr(type(path_manager), "ontology_dir", property(lambda self: ONTOLOGY_DIR))
-    duckdb_config = SimpleNamespace(to_dict=lambda: {"type": "duckdb", "uri": str(database)})
-    monkeypatch.setattr(nightly_agent_config, "current_db_config", lambda datasource=None: duckdb_config)
+    # The mapping resolves ../semantic_models/aviation/aviation.yaml relative to subject/ontology.
+    nightly_agent_config.services.datasources["aviation"] = DbConfig(type="duckdb", uri=str(database))
+    nightly_agent_config.current_datasource = "aviation"
+    nightly_agent_config._project_root = tmp_path.resolve()
+    path_manager = DatusPathManager(
+        nightly_agent_config.home, project_name=nightly_agent_config.project_name, project_root=str(tmp_path)
+    )
+    nightly_agent_config.path_manager = path_manager
+    shutil.copy(MODEL_DIR / "aviation.yaml", path_manager.semantic_model_path(nightly_agent_config.current_datasource))
+    shutil.copytree(ONTOLOGY_DIR, path_manager.ontology_dir)
     return nightly_agent_config
 
 
